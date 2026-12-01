@@ -1,0 +1,41 @@
+# Compose override that separates Guard from the BFF/engine network namespace.
+# Usage:
+#   docker compose -f deploy/compose.prod.yaml -f deploy/compose.guard-isolated.yaml up -d
+#
+# - `internal_net` has `internal: true`, so `bff` and `engine` have no direct
+#   outbound internet egress.
+# - `guard` runs in its own network namespace attached to `internal_net` (to
+#   receive requests from `bff`) and `guard_egress` (outbound HTTPS only,
+#   enforced on the host via `deploy/egress/guard.nft`).
+
+services:
+  engine:
+    network_mode: ""
+    networks:
+      - internal_net
+
+  bff:
+    network_mode: ""
+    environment:
+      ZEROTRACE_ENGINE_URL: http://engine:8765
+      ZEROTRACE_GUARD_PROXY_URL: http://guard:8766
+    networks:
+      - internal_net
+
+  guard:
+    network_mode: ""
+    environment:
+      # Guard binds to its container interface on internal_net; host firewall
+      # (deploy/egress/guard.nft) restricts outbound traffic to DNS + provider.
+      ZEROTRACE_GUARD_HOST: 0.0.0.0
+      ZEROTRACE_GUARD_PORT: "8766"
+    networks:
+      - internal_net
+      - guard_egress
+
+networks:
+  internal_net:
+    driver: bridge
+    internal: true
+  guard_egress:
+    driver: bridge

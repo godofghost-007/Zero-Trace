@@ -61,16 +61,12 @@ The allowlisted provider request must still succeed through Guard. Record the
 container image digest, namespace/firewall rules, canary output, and reviewer in
 `tasks/evidence/`. A unit test alone is not network-level evidence.
 
-## Current compose caveat
+## Isolated Compose override & host firewall reference
 
-The reference `deploy/compose.prod.yaml` currently shares the engine network
-namespace so Guard, BFF, and engine can use loopback URLs. That is convenient
-but it does not isolate Guard egress. Before production, either:
+Use [compose.guard-isolated.yaml](./compose.guard-isolated.yaml) together with [compose.prod.yaml](./compose.prod.yaml) to separate `bff`/`engine` onto an `internal: true` bridge (`internal_net`) with no outbound internet access, while placing `guard` in its own namespace with outbound egress filtered by [egress/guard.nft](./egress/guard.nft):
 
-1. split Guard into its own namespace with the firewall above and give the BFF a
-   private Unix-socket/loopback bridge; or
-2. keep the shared namespace and explicitly accept the residual risk with a
-   documented reviewer signoff.
+```sh
+docker compose -f deploy/compose.prod.yaml -f deploy/compose.guard-isolated.yaml up -d
+```
 
-The first option is the production target. The local preview remains
-inspect-only and loopback-only; it is not a public deployment.
+The default `deploy/compose.prod.yaml` keeps `network_mode: "service:engine"` for single-host loopback simplicity; use the isolated override for any multi-user or VPS deployment.

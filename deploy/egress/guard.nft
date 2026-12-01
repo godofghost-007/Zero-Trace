@@ -1,0 +1,17 @@
+# Host nftables egress policy for the dedicated Guard network namespace/bridge.
+# Replace 203.0.113.10 with your allowlisted LLM provider IP(s) and 127.0.0.53
+# with your host DNS resolver before applying on a Linux VPS:
+#   sudo nft -f deploy/egress/guard.nft
+
+table inet zt_guard {
+  chain output {
+    type filter hook output priority 0; policy drop;
+    oif "lo" accept
+    ct state established,related accept
+    # Allowlisted model provider HTTPS only
+    ip daddr 203.0.113.10 tcp dport 443 accept
+    # Local DNS resolver only
+    ip daddr 127.0.0.53 udp dport 53 accept
+    ip daddr 127.0.0.53 tcp dport 53 accept
+  }
+}

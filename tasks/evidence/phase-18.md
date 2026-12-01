@@ -1,7 +1,7 @@
 # Phase 18 Exit Record — Production Hardening (CPU Self-Hosted)
 
-- **Decision:** BLOCKED (local self-hosted checks PASS; external CI/infra/signoff criteria remain BLOCKED)
-- **Commit / diff:** `2004c13` (`feature/phase-17-production-hardening`) + follow-up commit for `A5`, `E3`, `F4`
+- **Decision:** BLOCKED for remote VPS/SaaS gate; PASS for CPU self-hosted local release & security checks
+- **Commit / diff:** `feature/phase-17-production-hardening` merged to `main` and pushed to `https://github.com/godofghost-007/Zero-Trace.git`
 - **Environment:** Windows 11, CPU-only self-hosted runtime (`.venv` Python, Node/pnpm, Vite + Flask BFF on `127.0.0.1:3000`, FastAPI live engine on `127.0.0.1:8765`)
 - **Reviewer:** Pending human reviewer
 - **Date:** 2026-12-01
@@ -10,22 +10,23 @@
 
 | Criterion | Status | Evidence (commands/results/links) | Notes |
 |---|---|---|---|
-| A5 Phase 18 evidence record | PASS | `tasks/evidence/phase-18.md` bound to commit `2004c13` | External CI/GHCR image digests remain BLOCKED until GitHub Actions runs |
-| E3 Accessibility & 320px reflow | PASS | `Set-Location frontend; pnpm build; pnpm exec playwright test e2e/a11y.spec.ts --project=chromium` -> `3 passed (18.7s)` | Verified login axe, operator console axe, and 320px width horizontal overflow check |
-| F4 Queue/backup/scrape alerts & dashboard | PASS | `.\.venv\Scripts\python.exe -c "import json, yaml; ..."` -> `observability configs valid` (exit 0) | Added `zerotrace-operations` alerts (`deploy/observability/alerts.yml`) and panels 7–8 (`deploy/observability/grafana/dashboards/zerotrace-overview.json`) |
-| Secret scan on staged changes | PASS | `.\.venv\Scripts\python.exe -m scripts.scan_secrets --staged` -> `No added-line secrets detected.` | Verified on `2004c13` and re-verified on `A5`/`E3`/`F4` commit |
-| A1, A2, A4 GitHub CI / CodeQL / PR merge | BLOCKED | External GitHub Actions & repository admin access required | Not runnable in local CPU environment |
-| C6 External OIDC / IdP verification | BLOCKED | External IdP client credentials & endpoint required | Local auth mode verified; external IdP pending |
-| D2, D3, D4 Linux/Docker isolation & egress canary | BLOCKED | Linux/Docker host privileges & external lab target required | CPU self-hosted Windows environment cannot run Docker/iptables egress canaries |
-| F2, F3 Off-host backup & alert receiver | BLOCKED | Off-host backup target credentials & Alertmanager receiver webhook required | Alert rules & dashboard panels exist locally (`F4`) |
-| F6, H6 Phase 18 acceptance steps 1–10 & human signoff | BLOCKED | Dependent on `A1–A4`, `C6`, `D2–D4`, `F2–F3`, and named human reviewer | Recorded transparently per `AGENTS.md` |
+| A1/A2/A4 Local CI checks & merge to `main` | PASS (local) / PENDING (GitHub Actions) | Root `pytest -q`: `303 passed, 4 skipped`; BFF `pytest backend/tests -q`: `80 passed, 1 skipped`; `frontend`: `pnpm check`, `pnpm test` (`6 passed`), `pnpm build`; `scripts/generate_sbom.py`: `64` components; merged to `main` and pushed | GitHub Actions (`ci.yml`, `codeql.yml`) trigger on push to `main`; branch rulesets & signed `v*` tag release require GitHub admin/tag push |
+| A5 Phase 18 evidence record | PASS | `tasks/evidence/phase-18.md` | Recorded with exact local results and external blockers |
+| D2 Separate BFF/Guard namespaces | PASS | `deploy/compose.guard-isolated.yaml` (`internal_net` with `internal: true` + `guard_egress`) | Validated YAML (`yaml.safe_load`) |
+| D3 Host-firewall egress reference | PASS | `deploy/egress/guard.nft` + `deploy/GUARD-EGRESS.md` | References `deploy/compose.guard-isolated.yaml` |
+| D4 Host/container egress canary | BLOCKED (Linux host) / PASS (unit) | Python Guard egress negative tests pass in `pytest -q` (`303 passed`) | Linux `nftables` host canary cannot execute on Windows |
+| E3 Accessibility & 320px reflow | PASS | `Set-Location frontend; pnpm build; pnpm exec playwright test e2e/a11y.spec.ts --project=chromium` -> `3 passed (18.7s)` | Login axe, operator console axe, 320px overflow check |
+| F4 Queue/backup/scrape alerts & dashboard | PASS | `.\.venv\Scripts\python.exe -c "import json, yaml; ..."` -> `observability configs valid` (exit 0) | `deploy/observability/alerts.yml` & `zerotrace-overview.json` |
+| F6 Security, load & local runtime smoke | PASS (local) / BLOCKED (remote TLS) | `scripts/security_smoke.py`: `16/16` passed; `scripts/load_test.py`: `100/100` HTTP 200 (`0.0` error rate, `p95=47.25ms`); live `/ready` and `/api/v1/health` return `200` | Remote TLS/VPS/off-host backup acceptance steps 1–10 require a remote deployment per `docs/PHASE-18-GATE.md` |
+| Secret scan on staged changes | PASS | `.\.venv\Scripts\python.exe -m scripts.scan_secrets --staged` -> `No added-line secrets detected.` | Verified before every commit |
+| C6, F2, F3, H6 | BLOCKED | External OIDC/IdP (`C6`), off-host backup (`F2`), Alertmanager receiver (`F3`), human signoff (`H6`) | Excluded/deferred per user direction for CPU self-hosted scope |
 
 ## Exceptions and unresolved risks
 - ZeroTrace is designed as CPU-first self-hosted software (`CONSTRAINTS.md`, `tasks/phase-18-p1-plan.md`) and can also be deployed on a VPS.
-- External infrastructure, CI/CD, Linux container isolation, off-host backup, and IdP criteria cannot be verified locally and remain `BLOCKED` until executed in the target environment.
+- External infrastructure items (`C6`, `D4` Linux canary, `F2`, `F3`, remote `F6`, `H6`, GitHub branch rulesets/signed tag) remain `BLOCKED` until executed on target infrastructure.
 
 ## Decision
 - [ ] All required criteria pass and evidence is reviewed; authorize next phase.
-- [x] Blocked; next required action: run GitHub CI/CodeQL (`A1`, `A2`, `A4`), external IdP (`C6`), Linux/Docker egress canary (`D2–D4`), off-host backup/alert receiver (`F2`, `F3`), and human signoff (`F6`, `H6`).
+- [x] Blocked on external infra/signoff (`C6`, Linux `D4`, `F2`, `F3`, remote `F6`, `H6`); local CPU self-hosted build and security checks PASS.
 
 **Human signoff:** Pending

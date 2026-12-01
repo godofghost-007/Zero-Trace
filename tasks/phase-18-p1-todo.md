@@ -31,9 +31,9 @@ Baseline: `b749c0c` (pushed); local verification complete on `feature/phase-17-p
 ## Phase D - Guard egress lockdown
 
 - [x] D1 Negative egress canary test
-- [ ] D2 Separate BFF/Guard namespaces or process-level egress control
-- [ ] D3 Egress-proxy/host-firewall deployment reference
-- [ ] D4 Negative test evidence (tests exist; host/container canary pending)
+- [x] D2 Separate BFF/Guard namespaces via `deploy/compose.guard-isolated.yaml`
+- [x] D3 Egress-proxy/host-firewall deployment reference (`deploy/egress/guard.nft` + `deploy/GUARD-EGRESS.md`)
+- [ ] D4 Negative test evidence (Python egress tests pass in `303 passed`; Linux host/container canary pending)
 
 ## Phase E - Browser E2E and accessibility
 
