@@ -9,7 +9,7 @@ Baseline: `b749c0c` (pushed); local verification complete on `feature/phase-17-p
 - [ ] A2 Validate CodeQL/release workflows; lowercase GHCR paths
 - [x] A3 CI checks for observability configs and image SBOM artifacts
 - [ ] A4 Merge feature PR; apply ruleset; signed release
-- [ ] A5 Phase 18 evidence template bound to commit/image digests
+- [x] A5 Phase 18 evidence template bound to commit `2004c13` (external CI/image digests remain BLOCKED)
 
 ## Phase B - Production startup and secrets
 
@@ -39,7 +39,7 @@ Baseline: `b749c0c` (pushed); local verification complete on `feature/phase-17-p
 
 - [x] E1 Playwright and deterministic fixture
 - [x] E2 Login/scope/synthetic scan/Guard/failure specs (multi-profile documented as out of scope)
-- [ ] E3 axe checks pass; zoom/reflow evidence still pending
+- [x] E3 axe checks pass; 320px reflow Playwright test passes (`e2e/a11y.spec.ts`, 3 passed)
 - [x] E4 Chromium/Firefox/WebKit CI job added
 - [x] E5 Cross-browser evidence passes locally and in CI `40395925263` (24/24)
 
@@ -48,7 +48,7 @@ Baseline: `b749c0c` (pushed); local verification complete on `feature/phase-17-p
 - [x] F1 Fake-rclone off-host copy test
 - [ ] F2 Scheduled backup and production restore drill
 - [ ] F3 Alertmanager receiver and on-call document
-- [ ] F4 Queue/backup/scrape alerts and dashboard panels
+- [x] F4 Queue/backup/scrape alerts and dashboard panels (verified via YAML/JSON validation)
 - [x] F5 Observability config checks in CI
 - [ ] F6 Phase 18 acceptance steps 1-10
 

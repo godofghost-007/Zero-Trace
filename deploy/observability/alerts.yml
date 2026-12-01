@@ -91,3 +91,32 @@ groups:
         annotations:
           summary: "An Intel feed is older than 26 hours"
           runbook: "docs/RUNBOOK-OPERATIONS.md#intel-feed-stale"
+
+  - name: zerotrace-operations
+    rules:
+      - alert: ZeroTraceReconQueueLag
+        expr: zerotrace_recon_queue_depth > 25
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Recon queue depth has stayed above 25 for 10 minutes"
+          runbook: "docs/RUNBOOK-OPERATIONS.md#scan-failures"
+
+      - alert: ZeroTraceBackupAgeHigh
+        expr: zerotrace_backup_age_seconds > 93600
+        for: 30m
+        labels:
+          severity: page
+        annotations:
+          summary: "Latest verified backup is older than 26 hours"
+          runbook: "docs/BACKUP-RESTORE.md"
+
+      - alert: ZeroTraceScrapeHealthDegraded
+        expr: sum(up{job=~"zerotrace-bff|zerotrace-engine"}) < 2
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "One or more ZeroTrace Prometheus scrape targets are down"
+          runbook: "docs/RUNBOOK-OPERATIONS.md#bff-or-engine-unavailable"

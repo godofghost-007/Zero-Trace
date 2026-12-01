@@ -35,3 +35,13 @@ test("the operator console has no serious accessibility violations", async ({ pa
   await expectConsole(page);
   await expectNoSeriousA11yViolations(page);
 });
+
+test("the operator console reflows at 320px width without horizontal overflow", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await signIn(page);
+  await expectConsole(page);
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 1,
+  );
+  expect(overflow).toBe(false);
+});
