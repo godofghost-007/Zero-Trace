@@ -43,13 +43,14 @@ type EventResponse = { items: EventItem[]; pending: number; bus: { state: string
 type HistoryResponse = { items: Array<{ id: string; stage: number; score: number | null; aei: number | null; vui: number | null; aiet: number | null; formulaVersion: string; calculatedAt: string }> };
 
 type Tab = "records" | "events" | "score";
-type Category = "nmap" | "subfinder" | "tls" | "synthetic";
+type Category = "nmap" | "subfinder" | "tls" | "synthetic" | "web_exposure";
 
 const CATEGORY_LABELS: Record<Category, string> = {
   nmap: "Nmap",
   subfinder: "Subfinder",
   tls: "TLS metadata",
   synthetic: "Synthetic inventory",
+  web_exposure: "Web exposure",
 };
 
 const EXPOSED_PORTS = new Set([80, 443, 8080, 8443]);
@@ -98,6 +99,7 @@ function scansFor(record: TargetRecord | null, category: Category): TargetScanRe
   if (category === "nmap") return record.scans.filter((scan) => scan.profileId.startsWith("service_inventory"));
   if (category === "subfinder") return record.scans.filter((scan) => scan.profileId.startsWith("passive_subdomain"));
   if (category === "tls") return record.scans.filter((scan) => scan.profileId === "tls_metadata_v1");
+  if (category === "web_exposure") return record.scans.filter((scan) => scan.profileId === "web_exposure_v1");
   return record.scans.filter((scan) => scan.profileId === "synthetic_inventory_v1");
 }
 
@@ -145,10 +147,30 @@ function scoreFor(record: TargetRecord | null, findings: IntelFinding[], globalA
   };
 }
 
+function latestScanAt(record: TargetRecord): string | null {
+  let latest: string | null = null;
+  for (const scan of record.scans) {
+    const candidate = scan.updatedAt ?? scan.createdAt ?? null;
+    if (candidate && (!latest || candidate > latest)) {
+      latest = candidate;
+    }
+  }
+  return latest;
+}
+
+function formatScanDate(value: string | null | undefined): string {
+  if (!value) return "No date";
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
+}
+
 export default function DatabasePage({ embedded = false }: { embedded?: boolean }) {
   const [tab, setTab] = useState<Tab>("records");
   const [expandedTarget, setExpandedTarget] = useState<string | null>(null);
   const [expandedCategory, setExpandedCategory] = useState<Category>("nmap");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [sortBy, setSortBy] = useState<"newest" | "oldest" | "name">("newest");
   const [targetPage, setTargetPage] = useState(0);
   const [scorePage, setScorePage] = useState(0);
   const [eventPage, setEventPage] = useState(0);
@@ -191,8 +213,27 @@ export default function DatabasePage({ embedded = false }: { embedded?: boolean 
         if (!byKey.has(key)) byKey.set(key, { scopeId: scope.scopeId, target, scans: [] });
       }
     }
-    return [...byKey.values()].sort((left, right) => left.target.localeCompare(right.target));
-  }, [recordsQuery.data, scopesQuery.data]);
+    const list = [...byKey.values()].filter((record) => {
+      if (!fromDate && !toDate) return true;
+      const latest = latestScanAt(record);
+      if (!latest) return false;
+      const day = latest.slice(0, 10);
+      if (fromDate && day < fromDate) return false;
+      if (toDate && day > toDate) return false;
+      return true;
+    });
+    return list.sort((left, right) => {
+      if (sortBy === "name") return left.target.localeCompare(right.target);
+      const leftAt = latestScanAt(left) ?? "";
+      const rightAt = latestScanAt(right) ?? "";
+      if (leftAt !== rightAt) {
+        return sortBy === "newest"
+          ? rightAt.localeCompare(leftAt)
+          : leftAt.localeCompare(rightAt);
+      }
+      return left.target.localeCompare(right.target);
+    });
+  }, [fromDate, recordsQuery.data, scopesQuery.data, sortBy, toDate]);
 
   const targetPages = Math.max(1, Math.ceil(targets.length / 10));
   const safeTargetPage = Math.min(targetPage, targetPages - 1);
@@ -219,10 +260,13 @@ export default function DatabasePage({ embedded = false }: { embedded?: boolean 
       subfinder: uniqueAssets(scansFor(record, "subfinder")),
       tlsMetadata: uniqueTls(scansFor(record, "tls")),
       syntheticInventory: uniqueAssets(scansFor(record, "synthetic")),
+      webExposure: uniqueServices(scansFor(record, "web_exposure")),
       scans: record.scans.map((scan) => ({
         scanId: scan.scanId,
         profileId: scan.profileId,
         state: scan.state,
+        createdAt: scan.createdAt ?? null,
+        updatedAt: scan.updatedAt ?? null,
         warnings: scan.warnings,
       })),
     });
@@ -280,7 +324,17 @@ export default function DatabasePage({ embedded = false }: { embedded?: boolean 
     </div>
 
     {tab === "records" && <div className="database-layout">
-      <Panel title="Targets and evidence" subtitle="Open a target to inspect Nmap, Subfinder, TLS metadata, and synthetic inventory. Download includes the target readiness score." tag={`${targets.length} TARGET(S)`}>
+      <Panel title="Targets and evidence" subtitle="Open a target to inspect Nmap, Subfinder, TLS metadata, Synthetic inventory, and Web exposure. Filter or sort by scan date." tag={`${targets.length} TARGET(S)`}>
+        <div className="form-actions" style={{ marginBottom: 10 }}>
+          <input type="date" aria-label="From date" value={fromDate} onChange={(e) => { setFromDate(e.target.value); setTargetPage(0); }} className="button button-ghost button-small" />
+          <input type="date" aria-label="To date" value={toDate} onChange={(e) => { setToDate(e.target.value); setTargetPage(0); }} className="button button-ghost button-small" />
+          <select aria-label="Sort targets" value={sortBy} onChange={(e) => setSortBy(e.target.value as "newest" | "oldest" | "name")} className="button button-ghost button-small">
+            <option value="newest">Newest scan first</option>
+            <option value="oldest">Oldest scan first</option>
+            <option value="name">Target name (A–Z)</option>
+          </select>
+          {(fromDate || toDate) && <button className="button button-ghost button-small" type="button" onClick={() => { setFromDate(""); setToDate(""); setTargetPage(0); }}>Clear</button>}
+        </div>
         {recordsQuery.error && <div className="console-alert" role="alert"><DatabaseIcon size={15} /><span>{recordsQuery.error}</span></div>}
         {targets.length === 0 ? (
           <div className="empty-console">
@@ -300,7 +354,7 @@ export default function DatabasePage({ embedded = false }: { embedded?: boolean 
                     {isOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
                     <div>
                       <b>{record.target}</b>
-                      <small>{record.scopeId} · {record.scans.length} profile record(s)</small>
+                      <small>{record.scopeId} · {record.scans.length} profile record(s) · {formatScanDate(latestScanAt(record))}</small>
                     </div>
                     <StateTag tone={score?.score === null || score === null ? "neutral" : score.score >= 70 ? "green" : score.score >= 50 ? "amber" : "red"}>
                       {score?.score === null || score === null ? "SCORE PENDING" : `${score.score.toFixed(0)} / 100`}
@@ -312,9 +366,9 @@ export default function DatabasePage({ embedded = false }: { embedded?: boolean 
                   {isOpen && (
                     <div className="target-record-body">
                       <div className="category-grid">
-                        {(["nmap", "subfinder", "tls", "synthetic"] as const).map((category) => {
-                          const count = category === "nmap"
-                            ? uniqueServices(scansFor(record, "nmap")).length
+                        {(["nmap", "subfinder", "tls", "synthetic", "web_exposure"] as const).map((category) => {
+                          const count = category === "nmap" || category === "web_exposure"
+                            ? uniqueServices(scansFor(record, category)).length
                             : category === "tls"
                               ? uniqueTls(scansFor(record, "tls")).length
                               : uniqueAssets(scansFor(record, category)).length;
@@ -438,9 +492,9 @@ export default function DatabasePage({ embedded = false }: { embedded?: boolean 
                   {open && (
                     <div className="target-score-body">
                       <div className="category-grid">
-                        {(["nmap", "subfinder", "tls", "synthetic"] as const).map((category) => {
-                          const count = category === "nmap"
-                            ? uniqueServices(scansFor(record, "nmap")).length
+                        {(["nmap", "subfinder", "tls", "synthetic", "web_exposure"] as const).map((category) => {
+                          const count = category === "nmap" || category === "web_exposure"
+                            ? uniqueServices(scansFor(record, category)).length
                             : category === "tls"
                               ? uniqueTls(scansFor(record, "tls")).length
                               : uniqueAssets(scansFor(record, category)).length;
@@ -500,7 +554,7 @@ function CategoryData({ record, category }: { record: TargetRecord; category: Ca
   const [page, setPage] = useState(0);
   const pageSize = 10;
   const scans = scansFor(record, category);
-  const items = category === "nmap"
+  const items = category === "nmap" || category === "web_exposure"
     ? uniqueServices(scans)
     : category === "tls"
       ? uniqueTls(scans)
@@ -513,16 +567,16 @@ function CategoryData({ record, category }: { record: TargetRecord; category: Ca
     <div className="category-data">
       <div className="category-data-head">
         <div><CodeLabel>{CATEGORY_LABELS[category]}</CodeLabel><b>{items.length} record(s)</b></div>
-        <small>{scans.map((scan) => scan.state).join(" · ") || "No scan yet"}</small>
+        <small>{scans.map((scan) => `${scan.state}${scan.updatedAt || scan.createdAt ? ` (${formatScanDate(scan.updatedAt ?? scan.createdAt)})` : ""}`).join(" · ") || "No scan yet"}</small>
       </div>
       {items.length === 0 ? <div className="empty-console compact"><b>No {CATEGORY_LABELS[category]} data</b><p>Run this profile from ZeroTrace to populate the record.</p></div> : (
         <>
           <div className="kv-list">
-            {category === "nmap" && (paged as TargetScanRecord["services"]).map((service, index) => (
+            {(category === "nmap" || category === "web_exposure") && (paged as TargetScanRecord["services"]).map((service, index) => (
               <div className="kv-row" key={`${service.asset}-${service.protocol}-${service.port}-${index}`}>
                 <span>{service.protocol.toUpperCase()} / {service.port}</span>
                 <b>{service.asset} · {service.product ?? "unknown"}{service.version ? ` ${service.version}` : ""}</b>
-                <small>{service.tlsStatus ?? "open service"}</small>
+                <small>{service.tlsStatus ?? (category === "web_exposure" ? "exposed path" : "open service")}</small>
               </div>
             ))}
             {category === "subfinder" && (paged as string[]).map((asset) => (

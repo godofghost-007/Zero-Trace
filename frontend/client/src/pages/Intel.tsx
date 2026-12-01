@@ -25,48 +25,16 @@ import {
   type EngineStatus,
   type FindingList,
   type IntelFinding,
+  type RemediationItem,
+  type RemediationList,
   type TargetRecord,
   type TargetRecordList,
 } from "@/lib/liveEngine";
 
 const PAGE_SIZE = 10;
-const QUEUE_KEY = "zerotrace.remediation.v1";
-
-type RemediationItem = {
-  id: string;
-  target: string;
-  scopeId: string;
-  port: number;
-  protocol: string;
-  cve: string;
-  serviceId: string;
-  script: string;
-  status: "queued" | "simulated";
-  createdAt: string;
-  note?: string;
-};
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : "The request failed.";
-}
-
-function loadQueue(): RemediationItem[] {
-  try {
-    const raw = window.localStorage.getItem(QUEUE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as RemediationItem[];
-    return Array.isArray(parsed) ? parsed.filter((item) => typeof item?.cve === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-function persistQueue(items: RemediationItem[]) {
-  try {
-    window.localStorage.setItem(QUEUE_KEY, JSON.stringify(items));
-  } catch {
-    // The in-memory queue still works if storage is unavailable.
-  }
 }
 
 function servicePort(finding: IntelFinding): { port: number; protocol: string } {
@@ -86,32 +54,6 @@ function epssOf(finding: IntelFinding): number {
 
 function kevOf(finding: IntelFinding): boolean {
   return Number(finding.priority.inputs.kev ?? 0) >= 1;
-}
-
-function buildScript(finding: IntelFinding, target: string): string {
-  const { port, protocol } = servicePort(finding);
-  return [
-    "#!/usr/bin/env bash",
-    "# ZeroTrace remediation script — review before use",
-    `# Target: ${target}`,
-    `# CVE: ${finding.cve_id}`,
-    `# Service: ${protocol}/${port}`,
-    "# Generated from a matched finding. ZeroTrace does not execute this script.",
-    "set -euo pipefail",
-    `PORT="${port}"`,
-    `PROTO="${protocol}"`,
-    'if command -v ufw >/dev/null 2>&1; then',
-    '  sudo ufw deny "${PORT}/${PROTO}"',
-    'elif command -v firewall-cmd >/dev/null 2>&1; then',
-    '  sudo firewall-cmd --permanent --add-rich-rule="rule family=\\"ipv4\\" port port=\\"${PORT}\\" protocol=\\"${PROTO}\\" reject"',
-    '  sudo firewall-cmd --reload',
-    'elif command -v nft >/dev/null 2>&1; then',
-    '  sudo nft add rule inet filter input "${PROTO}" dport "${PORT}" drop',
-    'else',
-    '  sudo iptables -A INPUT -p "${PROTO}" --dport "${PORT}" -j DROP',
-    'fi',
-    `echo "Blocked ${protocol}/${port} for ${finding.cve_id}"`,
-  ].join("\n");
 }
 
 function useFindings(refreshKey: number) {
@@ -153,10 +95,25 @@ export default function Intel() {
   const [page, setPage] = useState(0);
   const [assetPage, setAssetPage] = useState(0);
   const [queuePage, setQueuePage] = useState(0);
-  const [queue, setQueue] = useState<RemediationItem[]>(() => loadQueue());
   const [selectedQueueId, setSelectedQueueId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [correlating, setCorrelating] = useState(false);
+  const [runningId, setRunningId] = useState<string | null>(null);
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const remediationPath = useMemo(() => {
+    const params = new URLSearchParams();
+    if (fromDate) params.set("from", fromDate);
+    if (toDate) params.set("to", toDate);
+    const qs = params.toString();
+    return qs ? `/engine/remediation?${qs}` : "/engine/remediation";
+  }, [fromDate, toDate]);
+  const remediationQuery = useApiResource<RemediationList>(
+    remediationPath,
+    revision + refresh,
+  );
+  const queue = remediationQuery.data?.items ?? [];
   const recordsQuery = useApiResource<TargetRecordList>("/engine/records", revision + refresh);
   const statusQuery = useApiResource<EngineStatus>("/engine/status", revision + refresh);
   const findingsState = useFindings(revision + refresh);
@@ -168,6 +125,17 @@ export default function Intel() {
       ?? null
     : null;
   const assets = useMemo(() => new Set(record?.scans.flatMap((scan) => scan.assets) ?? []), [record]);
+  const tlsFindings = useMemo(
+    () => record?.scans.flatMap((scan) => scan.tlsFindings ?? []) ?? [],
+    [record],
+  );
+  const webExposures = useMemo(
+    () =>
+      record?.scans
+        .filter((scan) => scan.profileId === "web_exposure_v1")
+        .flatMap((scan) => scan.services) ?? [],
+    [record],
+  );
   const findings = useMemo(() => {
     if (!selection) return [];
     return findingsState.items.filter((finding) => assets.size === 0
@@ -192,58 +160,135 @@ export default function Intel() {
   const queuePages = Math.max(1, Math.ceil(queue.length / PAGE_SIZE));
   const safeQueuePage = Math.min(queuePage, queuePages - 1);
   const pagedQueue = queue.slice(safeQueuePage * PAGE_SIZE, (safeQueuePage + 1) * PAGE_SIZE);
-  const selectedItem = queue.find((item) => item.id === selectedQueueId) ?? queue[0] ?? null;
+  const selectedItem = queue.find((item) => item.remediationId === selectedQueueId) ?? queue[0] ?? null;
   const intel = status?.intel;
 
-  const correlate = () => {
+  const correlate = async () => {
     if (!selection) return;
     if (findings.length === 0) {
       setError("No matched findings for this target yet. Wait for Nmap and the Intel feeds, then refresh.");
       return;
     }
-    const next = [...queue];
-    let added = 0;
-    for (const finding of findings) {
-      const { port, protocol } = servicePort(finding);
-      const id = `${selection.scopeId}:${selection.target}:${protocol}:${port}:${finding.cve_id}`;
-      if (next.some((item) => item.id === id)) continue;
-      next.push({
-        id,
-        target: selection.target,
-        scopeId: selection.scopeId,
-        port,
-        protocol,
-        cve: finding.cve_id,
-        serviceId: finding.service_id,
-        script: buildScript(finding, selection.target),
-        status: "queued",
-        createdAt: new Date().toISOString(),
-      });
-      added += 1;
-    }
-    setQueue(next);
-    persistQueue(next);
-    setSelectedQueueId(next.at(-1)?.id ?? null);
-    setNotice(`${added} remediation script(s) queued. Each CVE has its own script.`);
+    setCorrelating(true);
     setError(null);
+    try {
+      let added = 0;
+      for (const finding of findings) {
+        const { port, protocol } = servicePort(finding);
+        if (queue.some((item) =>
+          item.scopeId === selection.scopeId &&
+          item.target === selection.target &&
+          item.protocol === protocol &&
+          item.port === port &&
+          item.cveId === finding.cve_id,
+        )) continue;
+        await apiRequest<RemediationItem>("/engine/remediation", {
+          method: "POST",
+          body: JSON.stringify({
+            scopeId: selection.scopeId,
+            target: selection.target,
+            assetId: finding.asset_id,
+            serviceId: finding.service_id,
+            cveId: finding.cve_id,
+            protocol,
+            port,
+          }),
+        });
+        added += 1;
+      }
+      setRefresh((value) => value + 1);
+      setSelectedQueueId(null);
+      setNotice(
+        `${added} remediation script(s) queued on the engine. Each CVE has its own script.`,
+      );
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setCorrelating(false);
+    }
   };
 
   const copyScript = async (item: RemediationItem) => {
     try {
       await navigator.clipboard.writeText(item.script);
-      setNotice(`Copied the ${item.cve} script.`);
+      setNotice(`Copied the ${item.cveId} script.`);
     } catch {
       setError("Clipboard access is unavailable. Select the script text and copy it manually.");
     }
   };
 
-  const runDryRun = (item: RemediationItem) => {
-    const next = queue.map((entry) => entry.id === item.id
-      ? { ...entry, status: "simulated" as const, note: "Dry run only. ZeroTrace did not execute the script." }
-      : entry);
-    setQueue(next);
-    persistQueue(next);
-    setNotice(`Dry run recorded for ${item.cve}. No command was executed.`);
+  const runRemediation = async (item: RemediationItem) => {
+    setRunningId(item.remediationId);
+    setError(null);
+    try {
+      const updated = await apiRequest<RemediationItem>(
+        `/engine/remediation/${item.remediationId}/run`,
+        {
+          method: "POST",
+          body: JSON.stringify({ confirm: true }),
+        },
+      );
+      setRefresh((value) => value + 1);
+      setSelectedQueueId(updated.remediationId);
+      const result = updated.lastRun;
+      if (result?.ok) {
+        setNotice(
+          `Applied inbound block for ${item.protocol}/${item.port} on this host (${result.durationMs} ms).`,
+        );
+      } else {
+        setError(
+          result?.message ?? "The firewall command did not succeed. Review the output below.",
+        );
+      }
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setRunningId(null);
+    }
+  };
+
+  const deleteRemediation = async (item: RemediationItem) => {
+    if (!window.confirm(`Delete the remediation record for ${item.cveId}?`)) return;
+    setRunningId(item.remediationId);
+    setError(null);
+    try {
+      await apiRequest<{ deleted: string }>(
+        `/engine/remediation/${item.remediationId}`,
+        { method: "DELETE" },
+      );
+      setRefresh((value) => value + 1);
+      setSelectedQueueId(null);
+      setNotice(`Deleted the remediation record for ${item.cveId}.`);
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setRunningId(null);
+    }
+  };
+  const revertRemediation = async (item: RemediationItem) => {
+    setRunningId(item.remediationId);
+    setError(null);
+    try {
+      const updated = await apiRequest<RemediationItem>(
+        `/engine/remediation/${item.remediationId}/revert`,
+        {
+          method: "POST",
+          body: JSON.stringify({ confirm: true }),
+        },
+      );
+      setRefresh((value) => value + 1);
+      setSelectedQueueId(updated.remediationId);
+      const result = updated.lastRun;
+      if (result?.ok) {
+        setNotice(`Reverted the inbound block for ${item.protocol}/${item.port}.`);
+      } else {
+        setError(result?.message ?? "Revert did not succeed. Review the output below.");
+      }
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setRunningId(null);
+    }
   };
 
   return <>
@@ -358,14 +403,68 @@ export default function Intel() {
           </Panel>
         </div>
 
+        <div className="two-column">
+          <Panel title="TLS metadata" subtitle="Certificate details collected by the TLS metadata service." tag="TLS">
+            {tlsFindings.length === 0 ? (
+              <div className="empty-console compact">
+                <ShieldCheck size={20} />
+                <b>No TLS metadata yet</b>
+                <p>TLS metadata appears after the TLS metadata profile runs for this target.</p>
+              </div>
+            ) : (
+              <div className="priority-list">
+                {tlsFindings.map((finding, index) => (
+                  <div className="priority-card" key={`${finding.subject}-${index}`}>
+                    <div className="priority-head">
+                      <div><span>SUBJECT</span><b>{finding.subject || "—"}</b></div>
+                      <StateTag tone={finding.status === "valid" ? "green" : finding.status === "expired" ? "red" : "amber"}>
+                        {(finding.status || "unknown").toUpperCase()}
+                      </StateTag>
+                    </div>
+                    <div className="priority-meta">
+                      <CodeLabel>issuer: {finding.issuer || "—"}</CodeLabel>
+                      <CodeLabel>expires: {finding.expires_at || "—"}</CodeLabel>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Panel>
+
+          <Panel title="Web exposure" subtitle="Publicly reachable sensitive paths (.git, .env) detected by Web Exposure." tag={`${webExposures.length} EXPOSED`}>
+            {webExposures.length === 0 ? (
+              <div className="empty-console compact">
+                <ShieldCheck size={20} />
+                <b>No exposed paths recorded</b>
+                <p>Run Web Exposure from ZeroTrace to check for publicly readable .git or .env files.</p>
+              </div>
+            ) : (
+              <div className="priority-list">
+                {webExposures.map((item, index) => (
+                  <div className="priority-card" key={`${item.asset}-${item.port}-${item.product}-${index}`}>
+                    <div className="priority-head">
+                      <div><span>PATH</span><b>{item.product ?? "exposed"}</b></div>
+                      <StateTag tone="red">EXPOSED</StateTag>
+                    </div>
+                    <div className="priority-meta">
+                      <CodeLabel>{item.asset}</CodeLabel>
+                      <CodeLabel>{item.protocol}/{item.port}</CodeLabel>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Panel>
+        </div>
+
         <Panel title="Correlation" subtitle="Build one firewall script per CVE and keep it in the remediation queue. Scripts are generated, never auto-run." tag="REMEDIATION QUEUE">
           <div className="correlation-bar">
             <div>
               <b>{findings.length} matched CVE(s)</b>
               <small>Correlation creates a queue item named by CVE. Multiple CVEs produce multiple scripts.</small>
             </div>
-            <button className="button button-primary" type="button" onClick={correlate} disabled={findings.length === 0}>
-              <Workflow size={15} /> Correlation
+            <button className="button button-primary" type="button" onClick={() => void correlate()} disabled={findings.length === 0 || correlating}>
+              <Workflow size={15} /> {correlating ? "Queuing…" : "Correlation"}
             </button>
           </div>
           {error && <div className="console-alert" role="alert"><CircleAlert size={15} /><span>{error}</span></div>}
@@ -374,17 +473,22 @@ export default function Intel() {
           <div className="remediation-layout">
             <div className="remediation-queue">
               <div className="remediation-queue-head"><b>Remediation queue</b><CodeLabel>{queue.length} SCRIPT(S)</CodeLabel></div>
+              <div className="form-actions" style={{ marginBottom: 8 }}>
+                <input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} className="button button-ghost button-small" />
+                <input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} className="button button-ghost button-small" />
+                {(fromDate || toDate) && <button className="button button-ghost button-small" type="button" onClick={() => { setFromDate(""); setToDate(""); }}>Clear</button>}
+              </div>
               {queue.length === 0 ? (
                 <div className="empty-console compact"><Terminal size={20} /><b>Queue empty</b><p>Click Correlation to generate scripts from the findings above.</p></div>
               ) : pagedQueue.map((item) => (
                 <button
-                  className={`remediation-item ${selectedItem?.id === item.id ? "remediation-item-active" : ""}`}
+                  className={`remediation-item ${selectedItem?.remediationId === item.remediationId ? "remediation-item-active" : ""}`}
                   type="button"
-                  key={item.id}
-                  onClick={() => setSelectedQueueId(item.id)}
+                  key={item.remediationId}
+                  onClick={() => setSelectedQueueId(item.remediationId)}
                 >
-                  <div><span>CVE</span><b>{item.cve}</b><small>{item.target} · {item.protocol}/{item.port}</small></div>
-                  <StateTag tone={item.status === "simulated" ? "green" : "amber"}>{item.status === "simulated" ? "DRY RUN" : "QUEUED"}</StateTag>
+                  <div><span>CVE</span><b>{item.cveId}</b><small>{item.target} · {item.protocol}/{item.port}</small></div>
+                  <StateTag tone={item.status === "applied" ? "green" : item.status === "failed" ? "red" : item.status === "reverted" ? "neutral" : "amber"}>{item.status === "applied" ? "APPLIED" : item.status === "failed" ? "FAILED" : item.status === "reverted" ? "REVERTED" : "QUEUED"}</StateTag>
                 </button>
               ))}
               {queuePages > 1 && <div className="form-actions">
@@ -398,25 +502,67 @@ export default function Intel() {
               {selectedItem ? (
                 <>
                   <div className="script-viewer-head">
-                    <div><span>SCRIPT</span><b>{selectedItem.cve}</b><small>{selectedItem.target} · {selectedItem.protocol}/{selectedItem.port}</small></div>
+                    <div><span>SCRIPT</span><b>{selectedItem.cveId}</b><small>{selectedItem.target} · {selectedItem.protocol}/{selectedItem.port}</small></div>
                     <div className="form-actions">
                       <button className="button button-ghost button-small" type="button" onClick={() => void copyScript(selectedItem)}><Copy size={14} /> Copy</button>
-                      <button className="button button-ghost button-small" type="button" onClick={() => downloadJson(`zerotrace-${safeFilename(selectedItem.cve)}-remediation.json`, selectedItem)}><Download size={14} /> Download</button>
+                      <button className="button button-ghost button-small" type="button" onClick={() => downloadJson(`zerotrace-${safeFilename(selectedItem.cveId)}-remediation.json`, selectedItem)}><Download size={14} /> Download</button>
                     </div>
                   </div>
                   <pre className="script-block"><code>{selectedItem.script}</code></pre>
                   <div className="script-run">
                     <div>
                       <b>Run</b>
-                      <small>{selectedItem.status === "simulated" ? selectedItem.note : "Local dry-run only. ZeroTrace does not execute the script against the target."}</small>
+                      <small>
+                        {selectedItem.status === "applied"
+                          ? "Applied on this host. Click Revert to undo."
+                          : selectedItem.status === "reverted"
+                            ? "Reverted. Click Run to apply again."
+                            : "Runs a real firewall block on the host running ZeroTrace. Admin only, requires confirmation."}
+                      </small>
                     </div>
-                    <button className="button button-primary" type="button" onClick={() => runDryRun(selectedItem)} disabled={selectedItem.status === "simulated"}>
-                      <Play size={15} />{selectedItem.status === "simulated" ? "Dry run recorded" : "Run dry-run"}
-                    </button>
+                    <div className="form-actions">
+                      <button
+                        className="button button-primary"
+                        type="button"
+                        onClick={() => void runRemediation(selectedItem)}
+                        disabled={runningId !== null || selectedItem.status === "applied"}
+                      >
+                        <Play size={15} />{runningId === selectedItem.remediationId ? "Running…" : selectedItem.status === "applied" ? "Applied" : "Run"}
+                      </button>
+                      <button
+                        className="button button-ghost button-small"
+                        type="button"
+                        onClick={() => void revertRemediation(selectedItem)}
+                        disabled={runningId !== null || selectedItem.status !== "applied"}
+                      >
+                        Revert
+                      </button>
+                      <button
+                        className="button button-ghost button-small"
+                        type="button"
+                        onClick={() => void deleteRemediation(selectedItem)}
+                        disabled={runningId !== null}
+                      >
+                        Delete
+                      </button>
+                    </div>
                   </div>
+                  {selectedItem.lastRun && (
+                    <div className={`console-alert ${selectedItem.lastRun.ok ? "success" : ""}`} role="status">
+                      <Terminal size={15} />
+                      <span>
+                        <b>{selectedItem.lastRun.ok ? "Command succeeded" : "Command failed"}</b>
+                        {" · "}{selectedItem.lastRun.durationMs} ms · exit {selectedItem.lastRun.exitCode ?? "—"}
+                        {selectedItem.lastRun.stdout ? <><br /><code>{selectedItem.lastRun.stdout}</code></> : null}
+                        {selectedItem.lastRun.stderr ? <><br /><code>{selectedItem.lastRun.stderr}</code></> : null}
+                      </span>
+                    </div>
+                  )}
                   <div className="small-warning">
                     <ShieldCheck size={15} />
-                    <span>Apply the script on the target host after review. The scanner host cannot close a remote port, and this build never executes remediation automatically.</span>
+                    <span>
+                      Run applies an inbound block on the machine running ZeroTrace only. The script above is for applying the same block on the target host manually; ZeroTrace never contacts the target to change it.
+                    </span>
                   </div>
                 </>
               ) : (

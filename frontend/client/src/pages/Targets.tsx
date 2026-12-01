@@ -20,6 +20,7 @@ const DEFAULT_PROFILES = [
   "passive_subdomain_v1",
   "tls_metadata_v1",
   "synthetic_inventory_v1",
+  "web_exposure_v1",
 ];
 
 export default function Targets({ embedded = false }: { embedded?: boolean }) {
@@ -33,11 +34,12 @@ export default function Targets({ embedded = false }: { embedded?: boolean }) {
     const profiles = status?.profiles ?? [];
     const selected = DEFAULT_PROFILES.filter((profileId) => profiles.includes(profileId));
     if (selected.length > 0) return selected;
-    return profiles.slice(0, 4);
+    return profiles.slice(0, 5);
   }, [status?.profiles]);
 
   const [target, setTarget] = useState("");
   const [expires, setExpires] = useState("24");
+  const [authorized, setAuthorized] = useState(false);
   const [scopePage, setScopePage] = useState(0);
   const [busy, setBusy] = useState(false);
   const [removing, setRemoving] = useState<string | null>(null);
@@ -54,6 +56,12 @@ export default function Targets({ embedded = false }: { embedded?: boolean }) {
     const normalized = normalizeTarget(target);
     if (normalized.error) {
       setError(normalized.error);
+      return;
+    }
+    if (!authorized) {
+      setError(
+        "Confirm that you own this target or have written authorization to test it.",
+      );
       return;
     }
     if (availableProfiles.length === 0) {
@@ -75,6 +83,7 @@ export default function Targets({ embedded = false }: { embedded?: boolean }) {
         }),
       });
       setTarget("");
+      setAuthorized(false);
       setNotice(`${normalized.host} saved as an authorized target.`);
       setRefresh((value) => value + 1);
     } catch (reason) {
@@ -167,8 +176,20 @@ export default function Targets({ embedded = false }: { embedded?: boolean }) {
           </div>
           {error && <div className="console-alert" role="alert"><TriangleAlert size={15} /><span>{error}</span></div>}
           {notice && <div className="console-alert success" role="status"><ShieldCheck size={15} /><span>{notice}</span></div>}
+          <label className="confirm-check">
+            <input
+              type="checkbox"
+              checked={authorized}
+              onChange={(event) => { setAuthorized(event.target.checked); setError(null); }}
+              disabled={busy}
+            />
+            <span>
+              <b>I confirm I own {target.trim() || "this target"} or have written authorization to test it.</b>
+              <small>This acknowledgement is required before the scope is saved. ZeroTrace keeps the target on this machine and never scans outside an approved scope.</small>
+            </span>
+          </label>
           <div className="form-actions">
-            <button className="button button-primary" type="submit" disabled={busy || !status || availableProfiles.length === 0}>
+            <button className="button button-primary" type="submit" disabled={busy || !authorized || !status || availableProfiles.length === 0}>
               <Crosshair size={15} />{busy ? "Saving target…" : "Save authorized target"}
             </button>
             <Link href="/" className="button button-ghost">Open ZeroTrace <ArrowRight size={15} /></Link>
@@ -225,7 +246,7 @@ export default function Targets({ embedded = false }: { embedded?: boolean }) {
       <div className="workflow-strip">
         <div><span>01</span><b>Save target</b><small>Admin creates a bounded scope.</small></div>
         <ArrowRight size={16} />
-        <div><span>02</span><b>Run in ZeroTrace</b><small>Choose any of the four services.</small></div>
+        <div><span>02</span><b>Run in ZeroTrace</b><small>Choose any of the five services.</small></div>
         <ArrowRight size={16} />
         <div><span>03</span><b>Read evidence</b><small>Recon, Intel, and Database views update.</small></div>
       </div>

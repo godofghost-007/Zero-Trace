@@ -26,6 +26,11 @@ from .services.engine import (
     validate_base_url,
     validate_mode,
 )
+from .services.guard_settings import (
+    GuardLLMError,
+    GuardLLMSettingsStore,
+    inspect_with_llm,
+)
 
 engine_api = Blueprint("engine_api", __name__)
 
@@ -138,12 +143,9 @@ def update_engine_settings():
     api_key = payload.get("apiKey", "")
     if not isinstance(base_url, str) or not isinstance(mode, str):
         return _error("invalid_request", "baseUrl and mode must be strings.", 400)
-    if api_key is None or api_key == "":
-        resolved_key = current.api_key
-    elif isinstance(api_key, str):
-        resolved_key = validate_api_key(api_key)
-    else:
-        return _error("invalid_request", "apiKey must be a string.", 400)
+    # The engine API key is fixed for this installation and cannot be
+    # changed at runtime, so any operator input for apiKey is ignored.
+    resolved_key = current.api_key
     saved = _store().save(
         validate_base_url(base_url),
         resolved_key,
@@ -288,12 +290,12 @@ def verify_engine_authorization():
         return _error("invalid_request", "A challengeId is required.", 400)
     if (
         not isinstance(profile_ids, list)
-        or not 1 <= len(profile_ids) <= 4
+        or not 1 <= len(profile_ids) <= 8
         or any(not isinstance(item, str) or not item.strip() for item in profile_ids)
     ):
         return _error(
             "invalid_request",
-            "profileIds must contain one to four profile identifiers.",
+            "profileIds must contain one to eight profile identifiers.",
             400,
         )
     return jsonify(
@@ -388,6 +390,8 @@ def engine_records():
             "target": target,
             "profileId": profile_id,
             "state": state,
+            "createdAt": scan.get("createdAt"),
+            "updatedAt": scan.get("updatedAt"),
             "assets": [],
             "services": [],
             "tlsFindings": [],
@@ -505,6 +509,18 @@ def engine_guard_inspect():
         return _error("invalid_request", "Text is required.", 400)
     if len(text) > 8_000:
         return _error("invalid_request", "Text exceeds the 8,000 character limit.", 400)
+    guard_path = current_app.config.get("GUARD_SETTINGS_PATH")
+    guard_store = GuardLLMSettingsStore(
+        Path(guard_path)
+        if guard_path
+        else Path(current_app.config["DATA_DIR"]) / "guard-settings.json"
+    )
+    guard_settings = guard_store.load()
+    if guard_settings.enabled and guard_settings.api_key:
+        try:
+            return jsonify(inspect_with_llm(guard_settings, text))
+        except GuardLLMError as error:
+            return _error("guard_llm_error", str(error), error.status_code)
     return jsonify(
         _client().request(
             "POST", "/api/v1/guard/inspect", {"text": text}, timeout=6.0
@@ -575,4 +591,104 @@ def engine_intel_findings():
         _client().request(
             "GET", f"/api/v1/findings?{query}", timeout=6.0
         )
+    )
+
+
+@engine_api.get("/engine/remediation")
+def engine_list_remediation():
+    query = urlencode(
+        {
+            key: request.args.get(key)
+            for key in ("from", "to", "day")
+            if request.args.get(key)
+        }
+    )
+    path = "/api/v1/remediation" + (f"?{query}" if query else "")
+    return jsonify(_client().request("GET", path, timeout=15.0))
+
+
+@engine_api.post("/engine/remediation")
+def engine_create_remediation():
+    payload = _json_body()
+    if payload is None:
+        return _error("invalid_request", "A JSON object is required.", 400)
+    fields = _only(
+        payload,
+        {
+            "scopeId",
+            "target",
+            "assetId",
+            "serviceId",
+            "cveId",
+            "protocol",
+            "port",
+        },
+    )
+    if not isinstance(fields.get("port"), int) or not 1 <= fields["port"] <= 65535:
+        return _error("invalid_request", "port must be an integer between 1 and 65535.", 400)
+    return jsonify(
+        _client().request("POST", "/api/v1/remediation", fields, timeout=15.0)
+    ), 201
+
+
+@engine_api.post("/engine/remediation/<remediation_id>/run")
+def engine_run_remediation(remediation_id: str):
+    payload = _json_body()
+    if payload is None:
+        return _error("invalid_request", "A JSON object is required.", 400)
+    fields = _only(payload, {"confirm"})
+    if fields.get("confirm") is not True:
+        return _error("invalid_request", "confirm must be true.", 400)
+    return jsonify(
+        _client().request(
+            "POST",
+            f"/api/v1/remediation/{remediation_id}/run",
+            fields,
+            timeout=45.0,
+        )
+    )
+
+
+@engine_api.post("/engine/remediation/<remediation_id>/revert")
+def engine_revert_remediation(remediation_id: str):
+    payload = _json_body()
+    if payload is None:
+        return _error("invalid_request", "A JSON object is required.", 400)
+    fields = _only(payload, {"confirm"})
+    if fields.get("confirm") is not True:
+        return _error("invalid_request", "confirm must be true.", 400)
+    return jsonify(
+        _client().request(
+            "POST",
+            f"/api/v1/remediation/{remediation_id}/revert",
+            fields,
+            timeout=45.0,
+        )
+    )
+
+
+@engine_api.delete("/engine/remediation/<remediation_id>")
+def engine_delete_remediation(remediation_id: str):
+    return jsonify(
+        _client().request(
+            "DELETE",
+            f"/api/v1/remediation/{remediation_id}",
+            timeout=15.0,
+        )
+    )
+
+
+@engine_api.get("/engine/scanner-config")
+def engine_get_scanner_config():
+    return jsonify(_client().request("GET", "/api/v1/scanner-config", timeout=15.0))
+
+
+@engine_api.put("/engine/scanner-config")
+def engine_put_scanner_config():
+    payload = _json_body()
+    if payload is None:
+        return _error("invalid_request", "A JSON object is required.", 400)
+    fields = _only(payload, {"nmap", "subfinder"})
+    return jsonify(
+        _client().request("PUT", "/api/v1/scanner-config", fields, timeout=15.0)
     )

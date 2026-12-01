@@ -15,10 +15,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import date, datetime
 import json
 from pathlib import Path
 import sqlite3
 from threading import RLock
+import time
 from typing import Any, Iterable
 
 from .intel import (
@@ -41,15 +43,11 @@ def _iso(value: Any) -> str | None:
     return None if value is None else value.isoformat()
 
 
-def _parse_datetime(value: str | None):
-    from datetime import datetime
-
+def _parse_datetime(value: str | None) -> datetime | None:
     return None if value is None else datetime.fromisoformat(value)
 
 
-def _parse_date(value: str | None):
-    from datetime import date
-
+def _parse_date(value: str | None) -> date | None:
     return None if value is None else date.fromisoformat(value)
 
 
@@ -437,6 +435,8 @@ class LiveStore:
                 "assets": list(json.loads(row["assets"])),
                 "services": list(json.loads(row["services"])),
                 "tlsFindings": list(json.loads(row["tls_findings"])),
+                "createdAt": str(row["created_at"]) if row["created_at"] else None,
+                "updatedAt": str(row["updated_at"]) if row["updated_at"] else None,
             }
             for row in rows
         ]
@@ -607,6 +607,40 @@ class LiveStore:
                     (key, _json(payload)),
                 )
 
+    def save_intel_findings(
+        self,
+        findings: Iterable[ServiceFinding] = (),
+        uncertain_matches: Iterable[UncertainMatch] = (),
+    ) -> None:
+        """Persist correlated findings without rewriting feed facts or EPSS/KEV blobs."""
+
+        finding_rows = [
+            (
+                f"{finding.service_id}:{finding.cve_id}",
+                _json(finding_to_dict(finding)),
+            )
+            for finding in findings
+        ]
+        uncertain_rows = [
+            (
+                f"{match.service_id}:{match.cve_id}",
+                _json(uncertain_to_dict(match)),
+            )
+            for match in uncertain_matches
+        ]
+        with self._lock, self._session() as connection:
+            connection.execute("DELETE FROM live_findings")
+            connection.executemany(
+                "INSERT INTO live_findings (finding_id, payload) VALUES (?, ?)",
+                finding_rows,
+            )
+            connection.execute("DELETE FROM live_uncertain_matches")
+            connection.executemany(
+                "INSERT INTO live_uncertain_matches (match_id, payload) "
+                "VALUES (?, ?)",
+                uncertain_rows,
+            )
+
     def load_intel_state(self) -> dict[str, object]:
         with self._session() as connection:
             fact_rows = connection.execute(
@@ -622,9 +656,12 @@ class LiveStore:
                 "SELECT payload FROM live_uncertain_matches ORDER BY match_id"
             ).fetchall()
         meta = {str(row["key"]): json.loads(row["payload"]) for row in meta_rows}
-        facts = tuple(
-            fact_from_dict(json.loads(row["payload"])) for row in fact_rows
-        )
+        facts_list: list[VulnerabilityFact] = []
+        for idx, row in enumerate(fact_rows, start=1):
+            facts_list.append(fact_from_dict(json.loads(row["payload"])))
+            if idx % 2_500 == 0:
+                time.sleep(0.001)
+        facts = tuple(facts_list)
         findings = tuple(
             finding_from_dict(json.loads(row["payload"])) for row in finding_rows
         )

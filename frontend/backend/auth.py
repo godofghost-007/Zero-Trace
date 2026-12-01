@@ -469,7 +469,7 @@ def _required_role_for(method: str, path: str) -> str | None:
         return None
     if path == "/api/v1/auth/password":
         return None
-    if path == "/api/v1/settings/engine":
+    if path in {"/api/v1/settings/engine", "/api/v1/settings/guard"}:
         return "admin" if method in MUTATING_METHODS else None
     if method in MUTATING_METHODS:
         return "operator"

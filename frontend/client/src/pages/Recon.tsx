@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -32,6 +32,22 @@ const PAGE_SIZE = 10;
 function scanFor(record: TargetRecord | null, prefix: string): TargetScanRecord | null {
   if (!record) return null;
   return [...record.scans].reverse().find((scan) => scan.profileId.startsWith(prefix)) ?? null;
+}
+
+function activeScansFor(
+  record: TargetRecord | null,
+  selectedProfiles: readonly string[] | undefined,
+  scanIds: Record<string, string> | undefined,
+): TargetScanRecord[] {
+  if (!record) return [];
+  if (!selectedProfiles || selectedProfiles.length === 0) return record.scans;
+  const allowed = new Set(selectedProfiles);
+  const filtered = record.scans.filter((scan) => allowed.has(scan.profileId));
+  if (!scanIds || Object.keys(scanIds).length === 0) return filtered;
+  return filtered.filter((scan) => {
+    const expectedId = scanIds[scan.profileId];
+    return !expectedId || scan.scanId === expectedId;
+  });
 }
 
 function uniqueServices(record: TargetRecord | null) {
@@ -78,11 +94,27 @@ export default function Recon() {
   const statusQuery = useApiResource<EngineStatus>("/engine/status", revision + refresh);
   const status = statusQuery.data;
   const records = recordsQuery.data?.items ?? [];
-  const record = selection
+  const rawRecord = selection
     ? records.find((item) => item.target === selection.target && item.scopeId === selection.scopeId)
       ?? records.find((item) => item.target === selection.target)
       ?? null
     : null;
+  const record: TargetRecord | null = rawRecord
+    ? {
+        ...rawRecord,
+        scans: activeScansFor(rawRecord, selection?.profiles, selection?.scanIds),
+      }
+    : null;
+  const selectedServices = new Set(selection?.services ?? []);
+  const hasActiveScan = Boolean(
+    record?.scans.some((scan) => scan.state === "queued" || scan.state === "running"),
+  );
+
+  useEffect(() => {
+    if (!hasActiveScan) return;
+    const timer = window.setTimeout(() => setRefresh((value) => value + 1), 2000);
+    return () => window.clearTimeout(timer);
+  }, [hasActiveScan, refresh]);
   const assets = uniqueAssets(record);
   const services = uniqueServices(record);
   const tlsFindings = uniqueTls(record);
@@ -90,7 +122,12 @@ export default function Recon() {
   const subfinder = scanFor(record, "passive_subdomain");
   const tls = scanFor(record, "tls_metadata");
   const synthetic = scanFor(record, "synthetic_inventory");
+  const webExposure = scanFor(record, "web_exposure");
   const warnings = record?.scans.flatMap((scan) => scan.warnings) ?? [];
+  const stateForService = (
+    serviceId: "nmap" | "subfinder" | "tls" | "synthetic" | "web_exposure",
+    scan: TargetScanRecord | null,
+  ) => (selection && !selectedServices.has(serviceId) ? "not_selected" : stateOf(scan));
   const assetPages = Math.max(1, Math.ceil(assets.length / PAGE_SIZE));
   const servicePages = Math.max(1, Math.ceil(services.length / PAGE_SIZE));
   const tlsPages = Math.max(1, Math.ceil(tlsFindings.length / PAGE_SIZE));
@@ -106,10 +143,11 @@ export default function Recon() {
 
   const pipeline = [
     { id: "scope", title: "Scope approval", detail: selection?.scopeId ?? "No scope", state: selection ? "completed" : "not_run", icon: ShieldCheck },
-    { id: "nmap", title: "Nmap services", detail: nmap ? PROFILE_SHORT_LABELS[nmap.profileId] ?? nmap.profileId : "Not run", state: stateOf(nmap), icon: ScanLine },
-    { id: "subfinder", title: "Subfinder hosts", detail: subfinder ? PROFILE_SHORT_LABELS[subfinder.profileId] ?? subfinder.profileId : "Not run", state: stateOf(subfinder), icon: Globe2 },
-    { id: "tls", title: "TLS metadata", detail: tls ? "TLS read" : "Not run", state: stateOf(tls), icon: ShieldCheck },
-    { id: "synthetic", title: "Synthetic inventory", detail: synthetic ? "Synthetic fixture" : "Not run", state: stateOf(synthetic), icon: Server },
+    { id: "nmap", title: "Nmap services", detail: !selectedServices.has("nmap") ? "Not selected" : nmap ? PROFILE_SHORT_LABELS[nmap.profileId] ?? nmap.profileId : "Not run", state: stateForService("nmap", nmap), icon: ScanLine },
+    { id: "subfinder", title: "Subfinder hosts", detail: !selectedServices.has("subfinder") ? "Not selected" : subfinder ? PROFILE_SHORT_LABELS[subfinder.profileId] ?? subfinder.profileId : "Not run", state: stateForService("subfinder", subfinder), icon: Globe2 },
+    { id: "tls", title: "TLS metadata", detail: !selectedServices.has("tls") ? "Not selected" : tls ? "TLS read" : "Not run", state: stateForService("tls", tls), icon: ShieldCheck },
+    { id: "synthetic", title: "Synthetic inventory", detail: !selectedServices.has("synthetic") ? "Not selected" : synthetic ? "Synthetic fixture" : "Not run", state: stateForService("synthetic", synthetic), icon: Server },
+    { id: "web_exposure", title: "Web exposure", detail: !selectedServices.has("web_exposure") ? "Not selected" : webExposure ? "Exposed path probe" : "Not run", state: stateForService("web_exposure", webExposure), icon: Globe2 },
     { id: "intel", title: "Intel handoff", detail: status?.intel.findings ? `${status.intel.findings} finding(s)` : "Awaiting evidence", state: status?.intel.findings ? "completed" : "queued", icon: Radar },
   ] as const;
 
@@ -226,10 +264,11 @@ export default function Recon() {
 
           <Panel title="Run state" subtitle="Warnings and profile states from the latest persisted scans." tag="EVIDENCE">
             <div className="kv-list">
-              <div className="kv-row"><span>NMAP</span><b>{stateOf(nmap)}</b><small>{nmap?.scanId ?? "no scan"}</small></div>
-              <div className="kv-row"><span>SUBFINDER</span><b>{stateOf(subfinder)}</b><small>{subfinder?.scanId ?? "no scan"}</small></div>
-              <div className="kv-row"><span>TLS</span><b>{stateOf(tls)}</b><small>{tls?.scanId ?? "no scan"}</small></div>
-              <div className="kv-row"><span>SYNTHETIC</span><b>{stateOf(synthetic)}</b><small>{synthetic?.scanId ?? "no scan"}</small></div>
+              <div className="kv-row"><span>NMAP</span><b>{stateForService("nmap", nmap)}</b><small>{nmap?.scanId ?? "no scan"}</small></div>
+              <div className="kv-row"><span>SUBFINDER</span><b>{stateForService("subfinder", subfinder)}</b><small>{subfinder?.scanId ?? "no scan"}</small></div>
+              <div className="kv-row"><span>TLS</span><b>{stateForService("tls", tls)}</b><small>{tls?.scanId ?? "no scan"}</small></div>
+              <div className="kv-row"><span>SYNTHETIC</span><b>{stateForService("synthetic", synthetic)}</b><small>{synthetic?.scanId ?? "no scan"}</small></div>
+              <div className="kv-row"><span>WEB EXPOSURE</span><b>{stateForService("web_exposure", webExposure)}</b><small>{webExposure?.scanId ?? "no scan"}</small></div>
             </div>
             {warnings.length > 0 ? (
               <>

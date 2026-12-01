@@ -17,7 +17,7 @@ system_api = Blueprint("system_api", __name__)
 def _battery() -> dict[str, object] | None:
     try:
         battery = psutil.sensors_battery()
-    except (AttributeError, NotImplementedError):
+    except (AttributeError, NotImplementedError, OSError, RuntimeError):
         return None
     if battery is None:
         return None
@@ -38,6 +38,11 @@ def system_info():
     memory = psutil.virtual_memory()
     disk = psutil.disk_usage(disk_root)
     frequency = psutil.cpu_freq()
+    freq_mhz = None
+    if frequency:
+        raw_freq = frequency.max or frequency.current
+        if raw_freq:
+            freq_mhz = round(raw_freq, 0)
     boot = psutil.boot_time()
     processor = platform.processor() or platform.uname().processor or "Unknown"
 
@@ -54,7 +59,7 @@ def system_info():
             "cpu": {
                 "logical": psutil.cpu_count(logical=True) or 0,
                 "physical": psutil.cpu_count(logical=False) or 0,
-                "frequencyMhz": round(frequency.max, 0) if frequency else None,
+                "frequencyMhz": freq_mhz,
             },
             "memory": {
                 "totalGb": _gigabytes(memory.total),

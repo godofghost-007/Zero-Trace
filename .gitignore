@@ -27,6 +27,7 @@ dist/
 
 # Application data and local services
 data/
+instance/
 backups/
 *.sqlite
 *.sqlite3

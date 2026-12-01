@@ -239,6 +239,8 @@ class PostgresLiveStore:
                 "assets": list(row["assets"]),
                 "services": list(row["services"]),
                 "tlsFindings": list(row["tls_findings"]),
+                "createdAt": _iso(row.get("created_at")),
+                "updatedAt": _iso(row.get("updated_at")),
             }
             for row in rows
         ]
@@ -417,6 +419,45 @@ class PostgresLiveStore:
                     """,
                     (key, _json(payload)),
                 )
+
+    def save_intel_findings(
+        self,
+        findings: Iterable[ServiceFinding] = (),
+        uncertain_matches: Iterable[UncertainMatch] = (),
+    ) -> None:
+        """Persist correlated findings without rewriting feed facts or EPSS/KEV blobs."""
+
+        finding_rows = [
+            (
+                f"{finding.service_id}:{finding.cve_id}",
+                _json(finding_to_dict(finding)),
+            )
+            for finding in findings
+        ]
+        uncertain_rows = [
+            (
+                f"{match.service_id}:{match.cve_id}",
+                _json(uncertain_to_dict(match)),
+            )
+            for match in uncertain_matches
+        ]
+        with self._session() as connection:
+            connection.execute("DELETE FROM live_findings")
+            with connection.cursor() as cursor:
+                if finding_rows:
+                    cursor.executemany(
+                        "INSERT INTO live_findings (finding_id, payload) "
+                        "VALUES (%s, %s)",
+                        finding_rows,
+                    )
+            connection.execute("DELETE FROM live_uncertain_matches")
+            with connection.cursor() as cursor:
+                if uncertain_rows:
+                    cursor.executemany(
+                        "INSERT INTO live_uncertain_matches (match_id, payload) "
+                        "VALUES (%s, %s)",
+                        uncertain_rows,
+                    )
 
     def load_intel_state(self) -> dict[str, object]:
         with self._session() as connection:

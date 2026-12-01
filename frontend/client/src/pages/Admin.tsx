@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Cable, Crosshair, Database, KeyRound, Layers, ShieldAlert } from "lucide-react";
 import { PageHeading, Panel, StateTag } from "@/components/DemoPrimitives";
 import EngineConnection from "@/components/EngineConnection";
+import ScannerScripts from "@/components/ScannerScripts";
 import PasswordChange from "@/components/PasswordChange";
 import { useAuth } from "@/lib/auth";
 import Architecture from "@/pages/Architecture";
@@ -63,7 +64,10 @@ export default function Admin() {
       ))}
     </div>
 
-    {tab === "engine" && <EngineConnection />}
+    {tab === "engine" && <>
+      <EngineConnection />
+      <ScannerScripts />
+    </>}
     {tab === "architecture" && <Architecture embedded />}
     {tab === "targets" && <Targets embedded />}
     {tab === "database" && <DatabasePage embedded />}

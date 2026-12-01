@@ -17,6 +17,7 @@ export type SelectedTarget = {
   scopeId: string;
   profiles: string[];
   services: ReconServiceId[];
+  scanIds?: Record<string, string>;
   selectedAt: string;
 };
 
@@ -62,11 +63,21 @@ function loadSelection(): SelectedTarget | null {
     if (services.length === 0) {
       services = [...DEFAULT_RECON_SERVICES];
     }
+    const scanIds =
+      parsed.scanIds && typeof parsed.scanIds === "object" && !Array.isArray(parsed.scanIds)
+        ? Object.fromEntries(
+            Object.entries(parsed.scanIds).filter(
+              (entry): entry is [string, string] =>
+                typeof entry[0] === "string" && typeof entry[1] === "string",
+            ),
+          )
+        : undefined;
     return {
       target: parsed.target,
       scopeId: parsed.scopeId,
       profiles,
       services,
+      scanIds,
       selectedAt: typeof parsed.selectedAt === "string"
         ? parsed.selectedAt
         : new Date().toISOString(),

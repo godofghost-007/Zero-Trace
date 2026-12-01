@@ -8,6 +8,15 @@ export type EngineSettings = {
   updatedAt: string;
 };
 
+export type GuardLLMSettings = {
+  enabled: boolean;
+  providerUrl: string;
+  model: string;
+  apiKeyConfigured: boolean;
+  apiKeyHint: string | null;
+  updatedAt: string;
+};
+
 export type EngineTestResult = {
   ok: boolean;
   latencyMs: number;
@@ -177,6 +186,8 @@ export type TargetScanRecord = {
   target: string;
   profileId: string;
   state: string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
   assets: string[];
   services: ScanResult["services"];
   tlsFindings: ScanResult["tlsFindings"];
@@ -218,6 +229,38 @@ export type FindingList = {
   };
 };
 
+export type RemediationLastRun = {
+  ok: boolean;
+  action: string;
+  command: string;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  message: string;
+  at: string;
+};
+
+export type RemediationItem = {
+  remediationId: string;
+  ownerId: string;
+  scopeId: string;
+  target: string;
+  assetId: string;
+  serviceId: string;
+  cveId: string;
+  protocol: "tcp" | "udp";
+  port: number;
+  script: string;
+  status: "queued" | "applied" | "failed" | "reverted";
+  createdAt: string;
+  updatedAt: string;
+  runCount: number;
+  lastRun: RemediationLastRun | null;
+};
+
+export type RemediationList = { items: RemediationItem[]; total: number };
+
 export type SystemInfo = {
   deviceType: string;
   hostname: string;
@@ -243,7 +286,7 @@ export const TERMINAL_SCAN_STATES = new Set([
   "cancelled",
 ]);
 
-export type ReconServiceId = "nmap" | "subfinder" | "tls" | "synthetic";
+export type ReconServiceId = "nmap" | "subfinder" | "tls" | "synthetic" | "web_exposure";
 
 export type ReconServiceDefinition = {
   id: ReconServiceId;
@@ -284,6 +327,13 @@ export const RECON_SERVICES: ReconServiceDefinition[] = [
     profileId: "synthetic_inventory_v1",
     description: "Local fixture inventory, no network",
   },
+  {
+    id: "web_exposure",
+    label: "Web Exposure",
+    priority: 5,
+    profileId: "web_exposure_v1",
+    description: "Active probe for exposed .git, .env, config files",
+  },
 ];
 
 export const DEFAULT_RECON_SERVICES: ReconServiceId[] = RECON_SERVICES.map(
@@ -295,6 +345,7 @@ export const RECON_SERVICE_LABELS: Record<ReconServiceId, string> = {
   subfinder: "Subfinder",
   tls: "TLS Metadata",
   synthetic: "Synthetic Inventory",
+  web_exposure: "Web Exposure",
 };
 
 export function profileIdsForServices(
@@ -308,6 +359,7 @@ export function profileIdsForServices(
 export function profileTimeoutSeconds(profileId: string): number {
   const timeouts: Record<string, number> = {
     synthetic_inventory_v1: 60,
+    web_exposure_v1: 60,
     tls_metadata_v1: 30,
     service_inventory_v1: 900,
     service_inventory_normal_v1: 300,
@@ -328,6 +380,7 @@ export const PROFILE_LABELS: Record<string, string> = {
   synthetic_inventory_v1: "Synthetic inventory — fixture, no network",
   service_inventory_v1: "Nmap — two-stage discovery, service and vulnerability scan",
   passive_subdomain_v1: "Subfinder — passive certificate-transparency discovery",
+  web_exposure_v1: "Web Exposure — active probe for exposed .git and .env files",
   service_inventory_normal_v1: "Nmap normal — top 100 TCP ports",
   service_inventory_medium_v1: "Nmap medium — top 1,000 ports + versions",
   service_inventory_high_v1: "Nmap high — all TCP ports + light versions",
@@ -343,6 +396,7 @@ export const PROFILE_SHORT_LABELS: Record<string, string> = {
   synthetic_inventory_v1: "Synthetic inventory",
   service_inventory_v1: "Nmap",
   passive_subdomain_v1: "Subfinder",
+  web_exposure_v1: "Web Exposure",
   service_inventory_normal_v1: "Nmap normal",
   service_inventory_medium_v1: "Nmap medium",
   service_inventory_high_v1: "Nmap high",

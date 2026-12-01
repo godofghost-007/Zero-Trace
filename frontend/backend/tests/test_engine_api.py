@@ -501,3 +501,59 @@ def test_engine_records_group_latest_results_by_target(client, monkeypatch):
         "/api/v1/recon/scans/scan-new/result",
         None,
     )
+
+
+def test_engine_scanner_config_get_and_put_forward_allowed_fields(client, monkeypatch):
+    calls = []
+
+    def fake_request(self, method, path, payload=None, **kwargs):
+        calls.append((method, path, payload))
+        return {
+            "nmap": {"enabled": False, "args": "", "script": ""},
+            "subfinder": {"enabled": False, "args": "", "script": ""},
+        }
+
+    monkeypatch.setattr(
+        "backend.engine_api.EngineClient.request", fake_request
+    )
+    fetched = client.get("/api/v1/engine/scanner-config")
+    assert fetched.status_code == 200
+    assert "nmap" in fetched.json
+
+    updated = client.put(
+        "/api/v1/engine/scanner-config",
+        json={
+            "nmap": {"enabled": True, "args": "-sV", "script": ""},
+            "unexpected": "ignored",
+        },
+    )
+    assert updated.status_code == 400
+    saved = client.put(
+        "/api/v1/engine/scanner-config",
+        json={"nmap": {"enabled": True, "args": "-sV", "script": ""}},
+    )
+    assert saved.status_code == 200
+    assert calls == [
+        ("GET", "/api/v1/scanner-config", None),
+        (
+            "PUT",
+            "/api/v1/scanner-config",
+            {"nmap": {"enabled": True, "args": "-sV", "script": ""}},
+        ),
+    ]
+
+
+def test_system_info_handles_zero_cpu_freq_and_battery_errors(client, monkeypatch):
+    class ZeroFreq:
+        max = 0.0
+        current = 2400.0
+
+    monkeypatch.setattr("backend.system_api.psutil.cpu_freq", lambda: ZeroFreq())
+    monkeypatch.setattr(
+        "backend.system_api.psutil.sensors_battery",
+        lambda: (_ for _ in ()).throw(OSError("sensor unavailable")),
+    )
+    response = client.get("/api/v1/system/info")
+    assert response.status_code == 200
+    assert response.json["cpu"]["frequencyMhz"] == 2400.0
+    assert response.json["battery"] is None

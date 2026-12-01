@@ -20,6 +20,7 @@ from app.recon import (
     SyntheticAdapter,
     Target,
     TLSAdapter,
+    WebExposureAdapter,
     ReconRateLimiter,
 )
 
@@ -496,6 +497,80 @@ class ReconAdapterTests(unittest.TestCase):
 
         self.assertEqual(result.tls_findings[0]["issuer"], "Synthetic CA")
         self.assertEqual(result.tls_findings[0]["status"], "valid")
+
+    def test_web_exposure_profile_requires_dns_resolution(self) -> None:
+        repository = InMemoryReconRepository()
+        engine = ReconEngine(
+            repository,
+            {"web_exposure_v1": WebExposureAdapter(fetcher=lambda *_: (404, b""))},
+            dns_resolver=None,
+        )
+        approved = scope(profiles=("web_exposure_v1",))
+
+        with self.assertRaises(ReconError):
+            engine.create_run(approved, target(), profile_id="web_exposure_v1")
+
+    def test_web_exposure_adapter_detects_exposed_files_and_ignores_html(self) -> None:
+        responses = {
+            "http://lab.example.test:80/.git/HEAD": (200, b"ref: refs/heads/main\n"),
+            "http://lab.example.test:80/.git/config": (
+                200,
+                b"[core]\n\trepositoryformatversion = 0\n",
+            ),
+            "http://lab.example.test:80/.env": (200, b"APP_ENV=production\nSECRET_KEY=supersecret\n"),
+            "https://lab.example.test:443/.git/HEAD": (
+                200,
+                b'<!doctype html><html><meta charset="utf-8"></html>',
+            ),
+            "https://lab.example.test:443/.git/config": (
+                200,
+                b'<html><body class="not-found">404</body></html>',
+            ),
+            "https://lab.example.test:443/.env": (
+                200,
+                b'<html><head><title>App</title><meta name="x" content="a=b"></head></html>',
+            ),
+        }
+
+        def fake_fetch(url: str, timeout: int) -> tuple[int, bytes]:
+            if url in responses:
+                return responses[url]
+            raise OSError("connection refused")
+
+        adapter = WebExposureAdapter(ports=(80, 443), fetcher=fake_fetch)
+        result = adapter.run(target(), PROFILES["web_exposure_v1"])
+
+        self.assertEqual(result.state, ReconRunState.COMPLETED)
+        self.assertEqual(
+            result.services,
+            (
+                ("lab.example.test", "tcp", 80, "exposed:/.git/HEAD"),
+                ("lab.example.test", "tcp", 80, "exposed:/.git/config"),
+                ("lab.example.test", "tcp", 80, "exposed:/.env"),
+            ),
+        )
+        self.assertNotIn("supersecret", " ".join(result.warnings))
+        self.assertEqual(len(result.warnings), 3)
+
+    def test_web_exposure_adapter_returns_completed_when_clean_and_partial_when_unreachable(
+        self,
+    ) -> None:
+        clean = WebExposureAdapter(
+            ports=(443,),
+            fetcher=lambda url, timeout: (404, b"Not Found"),
+        ).run(target(), PROFILES["web_exposure_v1"])
+        self.assertEqual(clean.state, ReconRunState.COMPLETED)
+        self.assertEqual(clean.warnings, ())
+        self.assertEqual(clean.services, ())
+
+        def fail(url: str, timeout: int) -> tuple[int, bytes]:
+            raise TimeoutError("timed out")
+
+        unreachable = WebExposureAdapter(ports=(80, 443), fetcher=fail).run(
+            target(), PROFILES["web_exposure_v1"]
+        )
+        self.assertEqual(unreachable.state, ReconRunState.PARTIAL)
+        self.assertEqual(unreachable.warnings, ("web endpoints unreachable",))
 
 
 if __name__ == "__main__":

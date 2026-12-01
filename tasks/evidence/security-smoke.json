@@ -81,7 +81,7 @@
       "passed": true
     }
   ],
-  "generatedAt": "2026-10-25T20:19:43.880860+00:00",
+  "generatedAt": "2026-12-01T13:56:58.249069+00:00",
   "limitations": [
     "Configuration and header checks only, not a penetration test.",
     "No live TLS proxy or Caddy assertion was exercised.",

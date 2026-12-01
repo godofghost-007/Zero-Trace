@@ -7,6 +7,7 @@ only after inspecting the prompt.
 
 from __future__ import annotations
 
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from flask import Blueprint, current_app, g, jsonify, request
@@ -17,6 +18,7 @@ from .services.guard_proxy import (
     GuardProxyError,
     GuardProxySettings,
 )
+from .services.guard_settings import GuardLLMSettingsStore
 
 guard_api = Blueprint("guard_api", __name__)
 
@@ -153,3 +155,60 @@ def guard_chat():
     for name, value in headers.items():
         response.headers[name] = value
     return response
+
+
+def _guard_settings_store() -> GuardLLMSettingsStore:
+    configured = current_app.config.get("GUARD_SETTINGS_PATH")
+    path = (
+        Path(configured)
+        if configured
+        else Path(current_app.config["DATA_DIR"]) / "guard-settings.json"
+    )
+    return GuardLLMSettingsStore(path)
+
+
+@guard_api.get("/settings/guard")
+def get_guard_settings():
+    return jsonify(_guard_settings_store().load().public())
+
+
+@guard_api.put("/settings/guard")
+def update_guard_settings():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _error("invalid_request", "A JSON object is required.", 400)
+    unknown = set(payload) - {"enabled", "providerUrl", "model", "apiKey", "clearApiKey"}
+    if unknown:
+        return _error(
+            "invalid_request",
+            f"Unexpected field(s): {', '.join(sorted(unknown))}.",
+            400,
+        )
+    store = _guard_settings_store()
+    current = store.load()
+    enabled = payload.get("enabled", current.enabled)
+    provider_url = payload.get("providerUrl", current.provider_url)
+    model = payload.get("model", current.model)
+    clear_key = payload.get("clearApiKey") is True
+    raw_key = payload.get("apiKey", "")
+    if not isinstance(enabled, bool) or not isinstance(provider_url, str) or not isinstance(model, str):
+        return _error(
+            "invalid_request",
+            "enabled must be boolean and providerUrl/model must be strings.",
+            400,
+        )
+    if not isinstance(raw_key, str):
+        return _error("invalid_request", "apiKey must be a string.", 400)
+    resolved_key = "" if clear_key else (raw_key if raw_key.strip() else current.api_key)
+    try:
+        saved = store.save(
+            enabled=enabled,
+            provider_url=provider_url,
+            model=model,
+            api_key=(
+                resolved_key
+            ),
+        )
+    except ValueError as error:
+        return _error("invalid_request", str(error), 400)
+    return jsonify(saved.public())

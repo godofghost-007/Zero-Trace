@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import logging
 import threading
@@ -77,7 +77,7 @@ class ScopeRequest(BaseModel):
     environment: str = Field(
         default="synthetic", pattern="^(synthetic|isolated_lab)$"
     )
-    profiles: tuple[str, ...] = Field(min_length=1, max_length=4)
+    profiles: tuple[str, ...] = Field(min_length=1, max_length=len(PROFILES))
     expiresInHours: int = Field(default=24, ge=1, le=168)
     authorizationId: str | None = Field(default=None, min_length=1, max_length=128)
 
@@ -92,7 +92,7 @@ class AuthorizationVerifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     challengeId: str = Field(min_length=1, max_length=128)
-    profileIds: tuple[str, ...] = Field(min_length=1, max_length=4)
+    profileIds: tuple[str, ...] = Field(min_length=1, max_length=len(PROFILES))
 
 
 class ScheduleRequest(BaseModel):
@@ -113,6 +113,8 @@ class _QueuedScan:
     idempotency_key: str | None
     state: ReconRunState = ReconRunState.QUEUED
     run: ReconRun | None = None
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
 class ReconQueue:
@@ -225,8 +227,19 @@ class ReconQueue:
         for job in tuple(self._jobs.values()):
             if job.state != ReconRunState.QUEUED:
                 continue
-            job.state = ReconRunState.RUNNING
-            self._persist_scan(job)
+            try:
+                self._run_job(job)
+            except Exception:
+                # A defect in one job must never stop the rest of the queue.
+                LOGGER.exception("recon job %s failed unexpectedly", job.scan_id)
+                job.state = ReconRunState.FAILED
+                self._safe_persist(job)
+
+    def _run_job(self, job: _QueuedScan) -> None:
+        job.state = ReconRunState.RUNNING
+        job.updated_at = datetime.now(timezone.utc).isoformat()
+        self._safe_persist(job)
+        try:
             job.run = self.engine.create_run(
                 job.scope,
                 job.target,
@@ -234,12 +247,35 @@ class ReconQueue:
                 idempotency_key=job.idempotency_key,
             )
             job.state = job.run.state
+        except Exception as error:
+            # Record the failure on the job and keep the worker moving so the
+            # next queued scan still runs.
+            LOGGER.warning("recon job %s failed: %s", job.scan_id, error)
+            warning = f"scan failed: {type(error).__name__}: {error}"[:300]
+            job.run = ReconRun(
+                run_id=self._new_scan_id(),
+                scope_id=job.scope.scope_id,
+                profile_id=job.profile_id,
+                target=job.target,
+                state=ReconRunState.FAILED,
+                warnings=(warning,),
+            )
+            self.repository.runs[job.run.run_id] = job.run
+            self.repository.results[job.run.run_id] = ReconResult((), ())
+            job.state = ReconRunState.FAILED
+        job.updated_at = datetime.now(timezone.utc).isoformat()
+        self._safe_persist(job)
+        if job.state in TERMINAL_STATES and self.on_scan_complete is not None:
+            try:
+                self.on_scan_complete(job)
+            except Exception:  # pragma: no cover - keep the worker alive
+                LOGGER.exception("scan completion hook failed")
+
+    def _safe_persist(self, job: _QueuedScan) -> None:
+        try:
             self._persist_scan(job)
-            if job.state in TERMINAL_STATES and self.on_scan_complete is not None:
-                try:
-                    self.on_scan_complete(job)
-                except Exception:  # pragma: no cover - keep the worker alive
-                    LOGGER.exception("scan completion hook failed")
+        except Exception:  # pragma: no cover - storage must not stop the queue
+            LOGGER.exception("scan persistence failed for %s", job.scan_id)
 
     def cancel(self, scan_id: str) -> _QueuedScan:
         job = self._jobs.get(scan_id)
@@ -306,6 +342,8 @@ class ReconQueue:
                 profile_id=str(row["profileId"]),
                 idempotency_key=None,
                 state=state,
+                created_at=str(row.get("createdAt") or datetime.now(timezone.utc).isoformat()),
+                updated_at=str(row.get("updatedAt") or datetime.now(timezone.utc).isoformat()),
             )
             run_id = row.get("runId")
             warnings = tuple(str(item) for item in row.get("warnings", []))

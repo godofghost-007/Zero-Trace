@@ -38,6 +38,7 @@ const SERVICE_ICONS = {
   subfinder: Globe2,
   tls: ShieldCheck,
   synthetic: Layers,
+  web_exposure: Globe2,
 } as const;
 
 function messageOf(error: unknown): string {
@@ -60,11 +61,13 @@ export default function ZeroTrace() {
   const [services, setServices] = useState<ReconServiceId[]>([
     ...DEFAULT_RECON_SERVICES,
   ]);
+  const [authorized, setAuthorized] = useState(false);
   const [running, setRunning] = useState(false);
   const [steps, setSteps] = useState<RunStep[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const activeRef = useRef(true);
+  const hydratedSelectionRef = useRef(false);
 
   useEffect(() => {
     activeRef.current = true;
@@ -81,7 +84,8 @@ export default function ZeroTrace() {
   }, [scopeId, scopes]);
 
   useEffect(() => {
-    if (selection) {
+    if (selection && !hydratedSelectionRef.current) {
+      hydratedSelectionRef.current = true;
       setTarget(selection.target);
       setScopeId(selection.scopeId);
       setServices(
@@ -113,9 +117,11 @@ export default function ZeroTrace() {
       ? "Select at least one service."
       : unavailableSelected
         ? "Some selected services are unavailable in this engine."
-        : `Priority: ${profiles
-            .map((profileId) => PROFILE_SHORT_LABELS[profileId] ?? profileId)
-            .join(" → ")}.`;
+        : !authorized
+          ? "Confirm you are authorized to test this target."
+          : `Priority: ${profiles
+              .map((profileId) => PROFILE_SHORT_LABELS[profileId] ?? profileId)
+              .join(" → ")}.`;
 
   const chooseScope = (nextScopeId: string) => {
     setScopeId(nextScopeId);
@@ -146,6 +152,12 @@ export default function ZeroTrace() {
       setError("Select a saved target first.");
       return;
     }
+    if (!authorized) {
+      setError(
+        "Confirm that you own this target or have written authorization to test it.",
+      );
+      return;
+    }
     if (profiles.length === 0) {
       setError("Select at least one available service.");
       return;
@@ -172,31 +184,63 @@ export default function ZeroTrace() {
         }),
       });
 
+      const selectedAt = new Date().toISOString();
+      const runScanIds: Record<string, string> = {};
       select({
         target,
         scopeId: nextScopeId,
         profiles,
         services: orderedServices,
-        selectedAt: new Date().toISOString(),
+        scanIds: runScanIds,
+        selectedAt,
       });
 
       // Create and wait for one scan at a time. This preserves the operator's
       // priority order even if the engine is later configured with more than
       // one concurrent worker.
+      let lastEnqueueAt = 0;
       for (const profileId of profiles) {
-        const response = await apiRequest<{ scanId: string; state: string }>(
-          "/engine/scans",
-          {
-            method: "POST",
-            body: JSON.stringify({
-              authorized: true,
-              scopeId: nextScopeId,
-              target,
-              profileId,
-            }),
-          },
-        );
+        const sinceLast = Date.now() - lastEnqueueAt;
+        if (lastEnqueueAt > 0 && sinceLast < 2200) {
+          await wait(2200 - sinceLast);
+          if (!activeRef.current) return;
+        }
+        lastEnqueueAt = Date.now();
+        let response: { scanId: string; state: string };
+        try {
+          response = await apiRequest<{ scanId: string; state: string }>(
+            "/engine/scans",
+            {
+              method: "POST",
+              body: JSON.stringify({
+                authorized: true,
+                scopeId: nextScopeId,
+                target,
+                profileId,
+              }),
+            },
+          );
+        } catch (reason) {
+          failures += 1;
+          setSteps((current) =>
+            current.map((item) =>
+              item.profileId === profileId
+                ? { ...item, state: "failed", error: messageOf(reason) }
+                : item,
+            ),
+          );
+          continue;
+        }
         const scanId = response.scanId;
+        runScanIds[profileId] = scanId;
+        select({
+          target,
+          scopeId: nextScopeId,
+          profiles,
+          services: orderedServices,
+          scanIds: { ...runScanIds },
+          selectedAt,
+        });
         let state = response.state;
         setSteps((current) =>
           current.map((item) =>
@@ -259,7 +303,10 @@ export default function ZeroTrace() {
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
-      if (activeRef.current) setRunning(false);
+      if (activeRef.current) {
+        setRunning(false);
+        setAuthorized(false);
+      }
     }
   };
 
@@ -268,7 +315,7 @@ export default function ZeroTrace() {
       <PageHeading
         eyebrow="ZEROTRACE / 00 · START"
         title="ZeroTrace"
-        description="Select a saved target, choose any of the four services, and run one bounded trace. Execution follows priority: Nmap, Subfinder, TLS Metadata, then Synthetic Inventory."
+        description="Select a saved target, choose any of the five services, and run one bounded trace. Execution follows priority: Nmap, Subfinder, TLS Metadata, Synthetic Inventory, then Web Exposure."
         actions={
           <StateTag
             tone={status ? "green" : statusQuery.loading ? "blue" : "red"}
@@ -285,7 +332,7 @@ export default function ZeroTrace() {
       <section className="zero-hero">
         <div className="zero-hero-copy">
           <div className="eyebrow">AUTHORIZED TRACE · LOCAL ENGINE</div>
-          <h2>One target. Four selectable services. One evidence chain.</h2>
+          <h2>One target. Five selectable services. One evidence chain.</h2>
           <p>
             ZeroTrace is the starting point. It reads the target list you saved
             in Admin, opens a short-lived scope, and runs the services you
@@ -297,6 +344,7 @@ export default function ZeroTrace() {
             <StateTag tone="blue">SUBFINDER · 2</StateTag>
             <StateTag tone="blue">TLS METADATA · 3</StateTag>
             <StateTag tone="blue">SYNTHETIC · 4</StateTag>
+            <StateTag tone="blue">WEB EXPOSURE · 5</StateTag>
           </div>
         </div>
         <div className="zero-hero-diagram" aria-hidden="true">
@@ -444,12 +492,28 @@ export default function ZeroTrace() {
                 </div>
               )}
 
+              <label className="confirm-check">
+                <input
+                  type="checkbox"
+                  checked={authorized}
+                  onChange={(event) => {
+                    setAuthorized(event.target.checked);
+                    setError(null);
+                  }}
+                  disabled={running}
+                />
+                <span>
+                  <b>I confirm I own {selectedTargetLabel} or have written authorization to test it.</b>
+                  <small>This acknowledgement is required for every run. It is not pre-filled, and it is cleared when the run finishes.</small>
+                </span>
+              </label>
+
               <div className="form-actions zero-run-actions">
                 <button
                   className="button button-primary button-run"
                   type="button"
                   onClick={() => void run()}
-                  disabled={!ready || running}
+                  disabled={!ready || !authorized || running}
                 >
                   <Play size={16} />
                   {running ? "Running bounded trace…" : `Run ${selectedTargetLabel}`}
@@ -492,7 +556,7 @@ export default function ZeroTrace() {
               <span>02</span>
               <div>
                 <b>Choose the services</b>
-                <p>Toggle Nmap, Subfinder, TLS Metadata, or Synthetic Inventory. The engine runs them in priority order.</p>
+                <p>Toggle Nmap, Subfinder, TLS Metadata, Synthetic Inventory, or Web Exposure. The engine runs only your selected services in priority order.</p>
               </div>
             </div>
             <div>

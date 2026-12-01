@@ -290,7 +290,12 @@ class EngineClient:
                     f"Live engine error ({error.code}): {message}", 502
                 ) from error
             raise EngineError(message, error.code) from error
-        except (URLError, TimeoutError, OSError) as error:
+        except TimeoutError as error:
+            raise EngineError(
+                "Live engine timed out while processing the request.",
+                504,
+            ) from error
+        except (URLError, OSError) as error:
             raise EngineError(
                 "Live engine is unreachable. Start it with python -m scripts.live_engine.",
                 502,

@@ -78,13 +78,19 @@ from app.recon import (  # noqa: E402
     SubprocessRunner,
     SyntheticAdapter,
     TLSAdapter,
+    WebExposureAdapter,
 )
 from app.recon_api import ReconQueue, create_recon_app  # noqa: E402
 from app.recon_authorization import (  # noqa: E402
     AuthorizationRegistry,
     SystemDnsTxtResolver,
 )
+from app.remediation_api import create_remediation_app  # noqa: E402
+from app.remediation_runner import RemediationRunner  # noqa: E402
+from app.remediation_store import RemediationStore  # noqa: E402
 from app.scan_schedule import ScanScheduleRegistry  # noqa: E402
+from app.scanner_config import ScannerConfigStore  # noqa: E402
+from app.scanner_config_api import create_scanner_config_app  # noqa: E402
 from app.scanner_versions import default_requirements  # noqa: E402
 from app.security import (  # noqa: E402
     AuthConfig,
@@ -175,13 +181,33 @@ def _correlate_repository(repository: InMemoryIntelRepository) -> None:
 
     findings: dict[str, object] = {}
     uncertain: list[object] = []
-    facts = [
-        fact for fact in repository.facts.values() if fact.cpe_names
-    ]
+    facts = sorted(
+        (fact for fact in repository.facts.values() if fact.cpe_names),
+        key=lambda item: item.cve_id,
+    )
+    facts_by_product: dict[str, list[object]] = {}
+    for fact in facts:
+        seen_products: set[str] = set()
+        for cpe in fact.cpe_names:
+            parts = cpe.split(":")
+            if len(parts) >= 5:
+                product = parts[4].lower()
+                if product not in seen_products:
+                    seen_products.add(product)
+                    facts_by_product.setdefault(product, []).append(fact)
+
     for service in sorted(
         repository.services.values(), key=lambda item: item.service_id
     ):
-        for fact in sorted(facts, key=lambda item: item.cve_id):
+        if service.cpe is None and service.product:
+            candidates = (
+                facts_by_product.get(service.product.lower(), [])
+                + facts_by_product.get("*", [])
+                + facts_by_product.get("-", [])
+            )
+        else:
+            candidates = facts
+        for fact in candidates:
             outcome = correlate_service(service, fact)
             if outcome.finding is not None:
                 findings[
@@ -228,7 +254,11 @@ def _readiness_payload(
             assets.add(service.asset)
             services[(service.asset, service.protocol, service.port)] = service
 
-    findings = list(repository.findings.values())
+    findings = [
+        finding
+        for finding in repository.findings.values()
+        if finding.asset_id in assets
+    ]
     nvd_loaded = any(
         fact.source == "nvd" for fact in repository.facts.values()
     )
@@ -244,7 +274,7 @@ def _readiness_payload(
             1 for service in services.values() if _is_exposed(service)
         ),
     )
-    state.record_findings(findings)
+    state.record_findings(findings if intel_complete else ())
     state.intel_complete = intel_complete
     state.total_requests = guard["total"]
     state.unblocked_attacks = guard["unblocked"]
@@ -464,8 +494,16 @@ class GuardInspectRequest(BaseModel):
     text: str = Field(min_length=1, max_length=8_000)
 
 
-def _configured_adapters(settings: EngineSettings | None = None) -> dict[str, object]:
+def _configured_adapters(
+    settings: EngineSettings | None = None,
+    scanner_config_store: object | None = None,
+) -> dict[str, object]:
     settings = settings or EngineSettings.from_env()
+    config_provider = (
+        (lambda: scanner_config_store.load())
+        if scanner_config_store is not None
+        else None
+    )
     adapters: dict[str, object] = {
         "synthetic_inventory_v1": SyntheticAdapter(
             AdapterResult(
@@ -484,12 +522,15 @@ def _configured_adapters(settings: EngineSettings | None = None) -> dict[str, ob
         # Two-stage discovery + focused service/vuln scan, adapted from the
         # operator-provided nmap.py script.
         adapters["service_inventory_v1"] = NmapScriptAdapter(
-            nmap, runner, ports=settings.nmap_ports
+            nmap, runner, ports=settings.nmap_ports, config_provider=config_provider
         )
     # Subfinder uses the passive certificate-transparency path from the
     # operator-provided subfinder.py script. No active DNS or target HTTP probe
     # is performed, so the subfinder binary is not required for this adapter.
-    adapters["passive_subdomain_v1"] = CtLogSubfinderAdapter()
+    adapters["passive_subdomain_v1"] = CtLogSubfinderAdapter(
+        config_provider=config_provider
+    )
+    adapters["web_exposure_v1"] = WebExposureAdapter()
     return adapters
 
 
@@ -545,7 +586,19 @@ def create_live_engine(
     feed_transport: object | None = None,
 ) -> FastAPI:
     repository = InMemoryReconRepository()
-    adapters = _configured_adapters(settings)
+    remediation_path = os.environ.get("ZEROTRACE_REMEDIATION_DB", "").strip()
+    remediation_store = RemediationStore(
+        Path(remediation_path).expanduser()
+        if remediation_path
+        else ROOT / "data" / "remediation.sqlite3"
+    )
+    scanner_config_path = os.environ.get("ZEROTRACE_SCANNER_CONFIG", "").strip()
+    scanner_config_store = ScannerConfigStore(
+        Path(scanner_config_path).expanduser()
+        if scanner_config_path
+        else ROOT / "instance" / "scanner-config.json"
+    )
+    adapters = _configured_adapters(settings, scanner_config_store)
     scanner_inventory = _scanner_inventory(settings)
     engine = ReconEngine(
         repository,
@@ -571,18 +624,45 @@ def create_live_engine(
             nvd_checkpoint=intel_repository.nvd_checkpoint,
         )
 
+    def persist_findings() -> None:
+        if hasattr(store, "save_intel_findings"):
+            store.save_intel_findings(
+                findings=intel_repository.findings.values(),
+                uncertain_matches=intel_repository.uncertain_matches,
+            )
+        else:
+            persist_intel()
+
     intel_repository.on_change = persist_intel
-    persisted = store.load_intel_state()
-    intel_repository.hydrate(
-        facts=persisted["facts"],  # type: ignore[arg-type]
-        epss_records=persisted["epss"],  # type: ignore[arg-type]
-        kev_records=persisted["kev"],  # type: ignore[arg-type]
-        ingestions=persisted["ingestions"],  # type: ignore[arg-type]
-        idempotency=persisted["idempotency"],  # type: ignore[arg-type]
-        findings=persisted.get("findings", ()),  # type: ignore[arg-type]
-        uncertain_matches=persisted.get("uncertain_matches", ()),  # type: ignore[arg-type]
-        nvd_checkpoint=persisted.get("nvd_checkpoint"),  # type: ignore[arg-type]
-    )
+    intel_loading = threading.Event()
+
+    def _hydrate_intel() -> None:
+        persisted = store.load_intel_state()
+        intel_repository.hydrate(
+            facts=persisted["facts"],  # type: ignore[arg-type]
+            epss_records=persisted["epss"],  # type: ignore[arg-type]
+            kev_records=persisted["kev"],  # type: ignore[arg-type]
+            ingestions=persisted["ingestions"],  # type: ignore[arg-type]
+            idempotency=persisted["idempotency"],  # type: ignore[arg-type]
+            findings=persisted.get("findings", ()),  # type: ignore[arg-type]
+            uncertain_matches=persisted.get("uncertain_matches", ()),  # type: ignore[arg-type]
+            nvd_checkpoint=persisted.get("nvd_checkpoint"),  # type: ignore[arg-type]
+        )
+
+    async_hydrate = False
+    store_path = getattr(store, "path", None)
+    if store_path is not None:
+        try:
+            # Large local demo DBs (e.g. 110k+ NVD facts) take >30s to deserialize;
+            # hydrate them in the background so the HTTP server binds immediately.
+            async_hydrate = Path(store_path).stat().st_size > 10 * 1024 * 1024
+        except OSError:
+            async_hydrate = False
+
+    if not async_hydrate:
+        _hydrate_intel()
+        intel_loading.set()
+
     intel_scheduler = IntelScheduler(
         intel_repository,
         transport,
@@ -606,7 +686,7 @@ def create_live_engine(
             labels={"profile": profile_id, "state": state},
         )
         _sync_scan_services(queue, intel_repository)
-        intel_repository.notify_change()
+        persist_findings()
 
     queue = ReconQueue(
         engine,
@@ -630,8 +710,31 @@ def create_live_engine(
             settings.target_allowlist, settings.target_denylist
         ),
     )
-    _sync_scan_services(queue, intel_repository)
-    persist_intel()
+    previous_findings = dict(intel_repository.findings)
+    previous_uncertain = list(intel_repository.uncertain_matches)
+    if not async_hydrate:
+        _sync_scan_services(queue, intel_repository)
+        if (
+            intel_repository.findings != previous_findings
+            or intel_repository.uncertain_matches != previous_uncertain
+        ):
+            persist_findings()
+
+    def _background_hydrate() -> None:
+        try:
+            _hydrate_intel()
+            before_findings = dict(intel_repository.findings)
+            before_uncertain = list(intel_repository.uncertain_matches)
+            _sync_scan_services(queue, intel_repository)
+            if (
+                intel_repository.findings != before_findings
+                or intel_repository.uncertain_matches != before_uncertain
+            ):
+                persist_findings()
+        except Exception:  # pragma: no cover - keep engine alive
+            LOGGER.exception("background intel hydration failed")
+        finally:
+            intel_loading.set()
 
     auth_config = AuthConfig(settings.auth_secret, settings.auth_secret)
     expected_digest = auth_config.api_key_digest(settings.api_key)
@@ -700,6 +803,12 @@ def create_live_engine(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
+        if async_hydrate and not intel_loading.is_set():
+            threading.Thread(
+                target=_background_hydrate,
+                name="zerotrace-intel-hydrate",
+                daemon=True,
+            ).start()
         thread = threading.Thread(
             target=scan_worker, name="zerotrace-recon-worker", daemon=True
         )
@@ -731,8 +840,18 @@ def create_live_engine(
         schedule_registry=schedule_registry,
     )
     intel_app = create_intel_app(intel_repository, principal_provider, transport)
+    remediation_app = create_remediation_app(
+        remediation_store,
+        principal_provider,
+        RemediationRunner(),
+    )
+    scanner_config_app = create_scanner_config_app(
+        scanner_config_store, principal_provider
+    )
     app.router.routes.extend(recon_app.routes)
     app.router.routes.extend(intel_app.routes)
+    app.router.routes.extend(remediation_app.routes)
+    app.router.routes.extend(scanner_config_app.routes)
 
     @app.exception_handler(AuthorizationError)
     async def authorization_error(
@@ -783,7 +902,7 @@ def create_live_engine(
 
     @app.get("/ready")
     async def ready() -> dict[str, object]:
-        storage_ok = store.ping()
+        storage_ok = store.ping() and remediation_store.ping()
         scanners_ok = all(
             bool(details["compatible"])
             for details in scanner_inventory.values()
@@ -792,7 +911,7 @@ def create_live_engine(
             "status": "ready" if storage_ok and scanners_ok else "degraded",
             "checks": {
                 "recon": "ok" if scanners_ok else "degraded",
-                "intel": "ok",
+                "intel": "ok" if intel_loading.is_set() else "loading",
                 "guard": "ok",
                 "storage": "ok" if storage_ok else "degraded",
                 "scanners": {
@@ -919,6 +1038,8 @@ def create_live_engine(
                 "target": job.target.value,
                 "profileId": job.profile_id,
                 "state": str(job.state),
+                "createdAt": job.created_at,
+                "updatedAt": job.updated_at,
             }
             for job in queue._jobs.values()
             if job.scope.owner_id == current.subject
