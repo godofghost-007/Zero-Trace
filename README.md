@@ -5,17 +5,19 @@ ZeroTrace is a local-first cyber-defense demo with three cooperating modules:
 - **Trace Recon** — bounded attack-surface inventory and TLS metadata reads.
 - **Trace Intel** — normalized vulnerability facts, CISA KEV/EPSS signals,
   service correlation, and explainable prioritization.
-- **Trace Guard** — prompt-injection and PII inspection for LLM traffic, with
-  no upstream model call.
+- **Trace Guard** - prompt-injection and PII inspection for LLM traffic. The
+  default is inspect-only; an explicitly configured loopback gateway and an
+  authenticated BFF chat route are available behind the Guard trust boundary.
 
 The operator-facing dashboard is a React single-page application served by a
 Flask backend-for-frontend (BFF). The BFF talks to the real Python modules
 directly for the fixture pages and, optionally, to a loopback-only FastAPI
 live engine for the Targets & Scope console.
 
-> **Status:** local demo and evaluation build. This is not a production
-> scanner, vulnerability service, LLM proxy, or multi-tenant console. See
-> [Safety boundaries](#safety-boundaries) and
+> **Status:** local demo plus the self-hosted production-hardening branch. It is
+> not yet a production-ready release until the Phase 18 gate and human signoff
+> are complete. See [Safety boundaries](#safety-boundaries),
+> [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md), and
 > [docs/decisions](docs/decisions) for the limits recorded with the build.
 
 ## What works
@@ -25,12 +27,13 @@ live engine for the Targets & Scope console.
 | Dashboard | React/Vite pages for Architecture, Database & Events, Recon, Intel, Guard, Targets & Scope, and Engine Settings |
 | Recon | Allowlisted synthetic, TLS-metadata, Nmap, Subfinder, and read-only S3 adapters; approved scopes; rate limits; retries; normalized inventory |
 | Intel | NVD/EPSS/CISA KEV parsing, service correlation, confidence/freshness, priority formula, persisted facts |
-| Guard | Prompt-injection and PII inspection, audit metadata, bounded request handling; inspect-only by design |
+| Guard | Prompt-injection and PII inspection, block/redact policy, strict upstream allowlist, model allowlist, key rotation, authenticated BFF chat route, audit metadata; inspect-only by default, optional loopback proxy |
 | Readiness | AEI/VUI/AIET components, explicit unknown inputs, persisted snapshots |
 | Live console | Server-side engine key, loopback-only engine URL, explicit operator authorization, durable demo state |
-| Auth | Local login, opaque DB-backed sessions, per-session CSRF, ordered viewer/operator/admin roles, CLI account management |
+| Auth | Local login, opaque DB-backed sessions, per-session CSRF, TOTP MFA, optional OIDC, password reset, session inventory, ordered viewer/operator/admin roles, CLI account management |
 | Intel schedule | Background NVD/EPSS/KEV runs through the same bounded ingestion path, persisted last-run status, KEV exposed in the UI |
-| Recovery | SHA-256-manifested SQLite and PostgreSQL backup, verification, and restore with pre-restore copies |
+| Recovery | Fernet-encrypted SQLite/PostgreSQL backup, inner/outer SHA-256 manifests, verification, retention, off-host copy, and destructive restore drill |
+| Observability | In-process metrics, JSON logs, request IDs, trace propagation, Prometheus rules, Alertmanager, Grafana dashboard, SLOs, and runbooks |
 | Persistence | PostgreSQL migrations for the production path; SQLite for the self-contained live-engine demo |
 | Tests | Python, BFF, and frontend suites plus type-check, build, Compose validation, and a disposable PostgreSQL smoke test |
 
@@ -172,24 +175,28 @@ readiness snapshots survive an engine restart.
 - No exploitation, brute force, credential attack, or automatic remediation is
   implemented.
 
-## Scan levels
+## Recon services
 
-Nmap and Subfinder each have their own scan-level dropdown inside the profile
-card. Normal is the default for both. The BFF still requires `authorized: true`
-for every scope and scan. High and Deep also require the blue DNS TXT ownership
-check and an `isolated_lab` scope. Normal and Medium may use the same blue check
-optionally; leaving it unchecked keeps the scope synthetic and bounded.
+ZeroTrace exposes four service toggle buttons: Nmap, Subfinder, TLS Metadata,
+and Synthetic Inventory. All four are selected by default. There are no scan
+level dropdowns. The BFF still requires `authorized: true` for every scope and
+scan, and the engine runs only the selected services in fixed priority order.
 
-| Level | Nmap | Subfinder | DNS TXT |
-|---|---|---|---|
-| Normal | `nmap -sT --top-ports 100 -oX - <target>` | `subfinder -d <domain> -silent -json` | No |
-| Medium | `nmap -sT -sV --top-ports 1000 -oX - <target>` | `subfinder -d <domain> -all -silent -json` | No |
-| High | `nmap -sT -sV -p- --version-light -oX - <target>` | `subfinder -d <domain> -all -recursive -silent -json` | Yes |
-| Deep | `nmap -sT -sV -p- --version-all -oX - <target>` | `subfinder -d <domain> -all -recursive -timeout 60 -max-time 12 -silent -json` | Yes |
+| Priority | Service | Execution |
+|---|---|---|
+| 1 | Nmap | Bounded discovery on the fixed high-value port list, then `-sV --version-light --script vuln` only on ports that were open |
+| 2 | Subfinder | Passive certificate-transparency records from crt.sh; no target DNS or HTTP probe |
+| 3 | TLS Metadata | One bounded certificate read on port 443 |
+| 4 | Synthetic Inventory | Local fixture inventory, no network |
 
-`ZEROTRACE_NMAP_PORTS` overrides the port list only for Normal and Medium. High
-and Deep always scan all TCP ports. High and Deep are slower, more visible, and
-must only run against targets you own or are explicitly authorized to test.
+The legacy High/Deep API profiles remain available for compatibility and still
+require DNS TXT ownership verification plus an `isolated_lab` scope. The operator
+console does not expose them.
+
+`ZEROTRACE_NMAP_PORTS` overrides the fixed high-value port list used by the Nmap
+service. The legacy High/Deep API profiles always scan all TCP ports, are slower
+and more visible, and must only run against targets you own or are explicitly
+authorized to test.
 
 ## Verification
 
@@ -219,10 +226,16 @@ Set-Location ..
 # Phase 16 scheduled feed run (requires the live engine)
 .\.venv\Scripts\python.exe -m scripts.feed_run --source kev
 
-# Phase 16 backup and restore
-Set-Location frontend
-..\.venv\Scripts\python.exe -m flask --app backend:create_app backup-db --output ..\backups\bff-demo.sqlite3
-..\.venv\Scripts\python.exe -m flask --app backend:create_app verify-db-backup ..\backups\bff-demo.sqlite3
+# Encrypted backup and restore (see docs/BACKUP-RESTORE.md)
+.\.venv\Scripts\python.exe -m scripts.backup_database generate-key
+.\.venv\Scripts\python.exe -m scripts.backup_database backup-sqlite `
+  --source data/live-engine.sqlite3 --output backups/live.ztb
+.\.venv\Scripts\python.exe -m scripts.backup_database verify --backup backups/live.ztb
+
+# Guard evaluation, runtime security, and smoke load
+.\.venv\Scripts\python.exe -m scripts.evaluate_guard
+frontend\.venv\Scripts\python.exe -m scripts.security_smoke
+frontend\.venv\Scripts\python.exe -m scripts.load_test --requests 100 --concurrency 10 --fail
 
 # Compose syntax
 Set-Location ..
@@ -249,11 +262,18 @@ and backup/restore gaps. Evidence is
 [tasks/evidence/phase-16.md](tasks/evidence/phase-16.md); human signoff is
 pending.
 
+Phase 17C-17F evidence is in
+[tasks/evidence/phase-17c.md](tasks/evidence/phase-17c.md),
+[tasks/evidence/phase-17d.md](tasks/evidence/phase-17d.md),
+[tasks/evidence/phase-17e.md](tasks/evidence/phase-17e.md), and
+[tasks/evidence/phase-17f.md](tasks/evidence/phase-17f.md).
+
 For a presenter-oriented walkthrough, exact demo commands, Nmap/Subfinder
 profiles, and the remaining-gap scorecard, see
 [docs/DEMO-GUIDE.md](docs/DEMO-GUIDE.md). For the production gap review and
 delivery estimate, see
-[docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md).
+[docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md). The release stop
+conditions are in [docs/PHASE-18-GATE.md](docs/PHASE-18-GATE.md).
 
 ## Repository layout
 
@@ -272,9 +292,9 @@ compose.lab.yaml         Loopback-only isolated lab containers
 
 ## Known limitations
 
-- Local account authentication is implemented, but there is no enterprise
-  identity provider, SSO, SCIM, or MFA. Tenant IDs are not row-level data
-  isolation.
+- Local account authentication includes TOTP MFA and optional OIDC. There is no
+  SAML, SCIM, hosted billing, or public signup in v1. Tenant IDs are not
+  row-level data isolation.
 - Fixture-backed views are intentionally synthetic.
 - NVD and EPSS are scheduled but API-only in the UI; the full live NVD sync was
   not run end to end.
@@ -284,7 +304,27 @@ compose.lab.yaml         Loopback-only isolated lab containers
 - The SQLite live store is demo infrastructure; PostgreSQL is the production
   persistence path. The host-port PostgreSQL path was intermittent during
   Docker Desktop checkpoints; the recorded smoke test uses the Compose network.
-- Backups are local and unencrypted; there is no offsite copy or retention
-  policy.
-- Performance and remediation are measured/proposed, not automatically
-  executed in production. The full 9 GB model profile is unproven.
+- Encrypted backups, retention, and a destructive restore drill exist, but the
+  drill used local Docker PostgreSQL. Off-host copy used a local directory, not
+  rclone/S3, and no production VPS/Supabase restore has been performed.
+- Observability assets are validated, but the overlay has not run against a
+  production stack. The shipped Alertmanager receiver is null.
+- The Guard detector is regex-based and English-only; its 40-case corpus is
+  regression evidence, not a security guarantee. No live provider call was made.
+- The Guard upstream gateway and OIDC callback are implemented but have not been
+  exercised against every provider. NVIDIA's free API is best-effort capacity,
+  not a production SLA. The external detector and Intel model slots are
+  reserved, not wired in this release.
+- Caddy edge rate limiting is configured and validated locally, but egress
+  allowlist enforcement is not configured.
+- The self-hosted release gate (Phase 18) and human signoff are still required
+  before calling this production-ready.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Self-hosted deployment
+
+See [deploy/README.md](deploy/README.md) for the Caddy, BFF, engine, Supabase,
+migration, backup, and rollback runbook.

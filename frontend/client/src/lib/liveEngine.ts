@@ -8,6 +8,15 @@ export type EngineSettings = {
   updatedAt: string;
 };
 
+export type GuardLLMSettings = {
+  enabled: boolean;
+  providerUrl: string;
+  model: string;
+  apiKeyConfigured: boolean;
+  apiKeyHint: string | null;
+  updatedAt: string;
+};
+
 export type EngineTestResult = {
   ok: boolean;
   latencyMs: number;
@@ -33,7 +42,9 @@ export type EngineStatus = {
     uncertainMatches: number;
     kevRecords?: number;
     epssRecords?: number;
+    nvdCheckpoint?: string | null;
     feeds: Record<string, string>;
+    schedule?: IntelSchedule;
   };
   guard: {
     mode: string;
@@ -49,6 +60,25 @@ export type EngineStatus = {
     coverage: number;
     status: string;
   };
+};
+
+export type IntelFeedSchedule = {
+  source: string;
+  state: string;
+  lastStarted: string | null;
+  lastCompleted: string | null;
+  lastError: string | null;
+  lastFactCount: number;
+  runs: number;
+  nextRun: string | null;
+  intervalSeconds: number;
+};
+
+export type IntelSchedule = {
+  enabled: boolean;
+  running: boolean;
+  initialDelaySeconds: number;
+  feeds: Record<string, IntelFeedSchedule>;
 };
 
 export type Readiness = {
@@ -150,6 +180,104 @@ export type GuardInspection = {
   mode: string;
 };
 
+export type TargetScanRecord = {
+  scanId: string;
+  scopeId: string;
+  target: string;
+  profileId: string;
+  state: string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  assets: string[];
+  services: ScanResult["services"];
+  tlsFindings: ScanResult["tlsFindings"];
+  warnings: string[];
+};
+
+export type TargetRecord = {
+  scopeId: string;
+  target: string;
+  scans: TargetScanRecord[];
+};
+
+export type TargetRecordList = { items: TargetRecord[] };
+
+export type IntelFinding = {
+  service_id: string;
+  asset_id: string;
+  cve_id: string;
+  match_method: string;
+  confidence: number;
+  evidence: string[];
+  freshness: string;
+  priority: {
+    formula_version: string;
+    score: number;
+    inputs: Record<string, number>;
+    missing: string[];
+    confidence: number;
+  };
+};
+
+export type FindingList = {
+  items: IntelFinding[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    totalPages: number;
+  };
+};
+
+export type RemediationLastRun = {
+  ok: boolean;
+  action: string;
+  command: string;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  message: string;
+  at: string;
+};
+
+export type RemediationItem = {
+  remediationId: string;
+  ownerId: string;
+  scopeId: string;
+  target: string;
+  assetId: string;
+  serviceId: string;
+  cveId: string;
+  protocol: "tcp" | "udp";
+  port: number;
+  script: string;
+  status: "queued" | "applied" | "failed" | "reverted";
+  createdAt: string;
+  updatedAt: string;
+  runCount: number;
+  lastRun: RemediationLastRun | null;
+};
+
+export type RemediationList = { items: RemediationItem[]; total: number };
+
+export type SystemInfo = {
+  deviceType: string;
+  hostname: string;
+  platform: string;
+  os: string;
+  release: string;
+  machine: string;
+  processor: string;
+  pythonVersion: string;
+  cpu: { logical: number; physical: number; frequencyMhz: number | null };
+  memory: { totalGb: number; availableGb: number };
+  disk: { path: string; totalGb: number; freeGb: number };
+  battery: { percent: number; plugged: boolean } | null;
+  bootTime: string;
+  uptimeSeconds: number;
+};
+
 export const TERMINAL_SCAN_STATES = new Set([
   "completed",
   "partial",
@@ -158,83 +286,91 @@ export const TERMINAL_SCAN_STATES = new Set([
   "cancelled",
 ]);
 
-export type ScanLevel = "normal" | "medium" | "high" | "deep";
+export type ReconServiceId = "nmap" | "subfinder" | "tls" | "synthetic" | "web_exposure";
 
-export type ScanLevelDefinition = {
-  id: ScanLevel;
+export type ReconServiceDefinition = {
+  id: ReconServiceId;
   label: string;
-  nmap: string;
-  subfinder: string;
-  requiresAuthorization: boolean;
+  priority: number;
+  profileId: string;
+  description: string;
 };
 
-export const SCAN_LEVELS: ScanLevelDefinition[] = [
+// Array order is execution priority. Keep this as the single source of truth
+// for both the selection buttons and the profile order sent to the engine.
+export const RECON_SERVICES: ReconServiceDefinition[] = [
   {
-    id: "normal",
-    label: "Normal",
-    nmap: "Top 100 TCP ports",
-    subfinder: "Default passive sources",
-    requiresAuthorization: false,
+    id: "nmap",
+    label: "Nmap",
+    priority: 1,
+    profileId: "service_inventory_v1",
+    description: "Two-stage service and vulnerability scan",
   },
   {
-    id: "medium",
-    label: "Medium",
-    nmap: "Top 1,000 ports + versions",
-    subfinder: "All passive sources",
-    requiresAuthorization: false,
+    id: "subfinder",
+    label: "Subfinder",
+    priority: 2,
+    profileId: "passive_subdomain_v1",
+    description: "Passive certificate-transparency discovery",
   },
   {
-    id: "high",
-    label: "High",
-    nmap: "All TCP ports + light versions",
-    subfinder: "Recursive passive sources",
-    requiresAuthorization: true,
+    id: "tls",
+    label: "TLS Metadata",
+    priority: 3,
+    profileId: "tls_metadata_v1",
+    description: "One bounded certificate read on port 443",
   },
   {
-    id: "deep",
-    label: "Deep",
-    nmap: "All TCP ports + full versions",
-    subfinder: "Recursive sources, longer collection",
-    requiresAuthorization: true,
+    id: "synthetic",
+    label: "Synthetic Inventory",
+    priority: 4,
+    profileId: "synthetic_inventory_v1",
+    description: "Local fixture inventory, no network",
+  },
+  {
+    id: "web_exposure",
+    label: "Web Exposure",
+    priority: 5,
+    profileId: "web_exposure_v1",
+    description: "Active probe for exposed .git, .env, config files",
   },
 ];
 
-export const LEVEL_PROFILE_IDS: Record<
-  "nmap" | "subfinder",
-  Record<ScanLevel, string>
-> = {
-  nmap: {
-    normal: "service_inventory_normal_v1",
-    medium: "service_inventory_medium_v1",
-    high: "service_inventory_high_v1",
-    deep: "service_inventory_deep_v1",
-  },
-  subfinder: {
-    normal: "passive_subdomain_normal_v1",
-    medium: "passive_subdomain_medium_v1",
-    high: "passive_subdomain_high_v1",
-    deep: "passive_subdomain_deep_v1",
-  },
+export const DEFAULT_RECON_SERVICES: ReconServiceId[] = RECON_SERVICES.map(
+  (service) => service.id,
+);
+
+export const RECON_SERVICE_LABELS: Record<ReconServiceId, string> = {
+  nmap: "Nmap",
+  subfinder: "Subfinder",
+  tls: "TLS Metadata",
+  synthetic: "Synthetic Inventory",
+  web_exposure: "Web Exposure",
 };
 
-export function scanLevelRequiresAuthorization(level: ScanLevel): boolean {
-  return level === "high" || level === "deep";
+export function profileIdsForServices(
+  services: readonly ReconServiceId[],
+): string[] {
+  return RECON_SERVICES.filter((service) => services.includes(service.id)).map(
+    (service) => service.profileId,
+  );
 }
 
 export function profileTimeoutSeconds(profileId: string): number {
   const timeouts: Record<string, number> = {
-    synthetic_inventory_v1: 30,
-    tls_metadata_v1: 15,
-    service_inventory_v1: 120,
-    service_inventory_normal_v1: 120,
-    service_inventory_medium_v1: 300,
+    synthetic_inventory_v1: 60,
+    web_exposure_v1: 60,
+    tls_metadata_v1: 30,
+    service_inventory_v1: 900,
+    service_inventory_normal_v1: 300,
+    service_inventory_medium_v1: 600,
     service_inventory_high_v1: 900,
     service_inventory_deep_v1: 1800,
-    passive_subdomain_v1: 120,
-    passive_subdomain_normal_v1: 120,
-    passive_subdomain_medium_v1: 300,
-    passive_subdomain_high_v1: 600,
-    passive_subdomain_deep_v1: 900,
+    passive_subdomain_v1: 180,
+    passive_subdomain_normal_v1: 300,
+    passive_subdomain_medium_v1: 600,
+    passive_subdomain_high_v1: 900,
+    passive_subdomain_deep_v1: 1200,
   };
   return timeouts[profileId] ?? 120;
 }
@@ -242,8 +378,9 @@ export function profileTimeoutSeconds(profileId: string): number {
 export const PROFILE_LABELS: Record<string, string> = {
   tls_metadata_v1: "TLS metadata — one real read on port 443",
   synthetic_inventory_v1: "Synthetic inventory — fixture, no network",
-  service_inventory_v1: "Nmap service scan — choose a level in this card",
-  passive_subdomain_v1: "Subfinder — choose a level in this card",
+  service_inventory_v1: "Nmap — two-stage discovery, service and vulnerability scan",
+  passive_subdomain_v1: "Subfinder — passive certificate-transparency discovery",
+  web_exposure_v1: "Web Exposure — active probe for exposed .git and .env files",
   service_inventory_normal_v1: "Nmap normal — top 100 TCP ports",
   service_inventory_medium_v1: "Nmap medium — top 1,000 ports + versions",
   service_inventory_high_v1: "Nmap high — all TCP ports + light versions",
@@ -257,8 +394,9 @@ export const PROFILE_LABELS: Record<string, string> = {
 export const PROFILE_SHORT_LABELS: Record<string, string> = {
   tls_metadata_v1: "TLS metadata",
   synthetic_inventory_v1: "Synthetic inventory",
-  service_inventory_v1: "Nmap service scan",
-  passive_subdomain_v1: "Subfinder passive",
+  service_inventory_v1: "Nmap",
+  passive_subdomain_v1: "Subfinder",
+  web_exposure_v1: "Web Exposure",
   service_inventory_normal_v1: "Nmap normal",
   service_inventory_medium_v1: "Nmap medium",
   service_inventory_high_v1: "Nmap high",
@@ -271,13 +409,13 @@ export const PROFILE_SHORT_LABELS: Record<string, string> = {
 
 export function normalizeTarget(input: string): { host: string; error: string | null } {
   let value = input.trim().toLowerCase();
-  if (!value) return { host: "", error: "Enter a domain or IPv4 address." };
+  if (!value) return { host: "", error: "Enter a domain name." };
   if (!/^[a-z][a-z0-9+.-]*:\/\//.test(value)) value = `https://${value}`;
   let parsed: URL;
   try {
     parsed = new URL(value);
   } catch {
-    return { host: "", error: "Enter a valid URL or hostname." };
+    return { host: "", error: "Enter a valid domain name." };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return { host: "", error: "Only http and https targets are supported." };
@@ -287,19 +425,67 @@ export function normalizeTarget(input: string): { host: string; error: string | 
     return { host: "", error: "IPv6 addresses and wildcards are not supported." };
   }
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
-    return { host, error: null };
+    return { host: "", error: "Enter a domain name, not an IP address." };
   }
   if (!host.includes(".")) {
     return {
       host: "",
-      error: "The engine needs a dotted name. localhost is not supported; use a domain or IPv4 address.",
+      error: "The engine needs a dotted domain name. localhost is not supported.",
     };
   }
   const labels = host.split(".");
   if (labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
-    return { host: "", error: "The hostname contains invalid characters." };
+    return { host: "", error: "The domain contains invalid characters." };
   }
   return { host, error: null };
+}
+
+// Suffix-only review labels for passive Subfinder output. These are heuristics,
+// not takeover confirmations: no DNS lookup, HTTP request, or cloud API call is
+// made by the browser or the passive profile.
+const TAKEOVER_REVIEW_SUFFIXES = [
+  ".s3.amazonaws.com",
+  ".herokuapp.com",
+  ".github.io",
+  ".gitlab.io",
+  ".netlify.app",
+  ".vercel.app",
+  ".azurewebsites.net",
+  ".cloudapp.net",
+  ".appspot.com",
+  ".firebaseapp.com",
+  ".web.app",
+  ".pages.dev",
+  ".workers.dev",
+  ".surge.sh",
+  ".bitbucket.io",
+  ".readthedocs.io",
+  ".ghost.io",
+  ".myshopify.com",
+  ".wordpress.com",
+  ".tumblr.com",
+  ".blogspot.com",
+  ".pantheonsite.io",
+  ".fly.dev",
+  ".onrender.com",
+  ".glitch.me",
+  ".repl.co",
+  ".cloudfront.net",
+  ".blob.core.windows.net",
+  ".trafficmanager.net",
+  ".azureedge.net",
+  ".fastly.net",
+  ".akamaiedge.net",
+  ".edgekey.net",
+  ".edgesuite.net",
+] as const;
+
+export function takeoverSignal(host: string): string | null {
+  const normalized = host.trim().toLowerCase().replace(/\.$/, "");
+  if (normalized.split(".").length < 3) return null;
+  return TAKEOVER_REVIEW_SUFFIXES.some((suffix) => normalized.endsWith(suffix))
+    ? "passive review"
+    : null;
 }
 
 export function scopeIdFor(host: string): string {

@@ -18,6 +18,7 @@ venv/
 *.pem
 *.key
 secrets/
+deploy/observability/metrics-token
 
 # Build and distribution output
 build/
@@ -26,6 +27,7 @@ dist/
 
 # Application data and local services
 data/
+instance/
 backups/
 *.sqlite
 *.sqlite3
@@ -35,6 +37,10 @@ backups/
 .docker/
 docker-compose.override.yml
 coverage.xml
+frontend/.e2e-data/
+frontend/.e2e-results/
+frontend/playwright-report/
+frontend/test-results/
 
 # Editors and operating-system files
 .vscode/settings.json
@@ -44,4 +50,5 @@ Thumbs.db
 
 # Local agent/tooling fixtures and archived checkpoints
 .agents/
+subfinder/
 zerotracedemo.zip

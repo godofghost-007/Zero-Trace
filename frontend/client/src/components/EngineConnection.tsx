@@ -1,15 +1,15 @@
 import { useEffect, useState } from "react";
 import { Cable, KeyRound, PlugZap, Save, ShieldCheck, TriangleAlert } from "lucide-react";
-import { PageHeading, Panel, StateTag } from "@/components/DemoPrimitives";
+import { Panel, StateTag } from "@/components/DemoPrimitives";
 import { apiRequest, useApiResource } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import type { EngineSettings, EngineTestResult } from "@/lib/liveEngine";
+import type { EngineSettings, EngineTestResult, GuardLLMSettings } from "@/lib/liveEngine";
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : "The request failed.";
 }
 
-export default function Settings() {
+export default function EngineConnection() {
   const { user } = useAuth();
   const canAdmin = user?.role === "admin";
   const query = useApiResource<EngineSettings>("/settings/engine", 0);
@@ -22,6 +22,15 @@ export default function Settings() {
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const guardQuery = useApiResource<GuardLLMSettings>("/settings/guard", 0);
+  const [guardEnabled, setGuardEnabled] = useState(false);
+  const [guardProviderUrl, setGuardProviderUrl] = useState("https://api.openai.com/v1/chat/completions");
+  const [guardModel, setGuardModel] = useState("gpt-4o-mini");
+  const [guardApiKey, setGuardApiKey] = useState("");
+  const [guardSettings, setGuardSettings] = useState<GuardLLMSettings | null>(null);
+  const [guardBusy, setGuardBusy] = useState(false);
+  const [guardError, setGuardError] = useState<string | null>(null);
+  const [guardNotice, setGuardNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!query.data) return;
@@ -29,6 +38,49 @@ export default function Settings() {
     setBaseUrl(query.data.baseUrl);
     setMode(query.data.mode);
   }, [query.data]);
+
+  useEffect(() => {
+    if (!guardQuery.data) return;
+    setGuardSettings(guardQuery.data);
+    setGuardEnabled(guardQuery.data.enabled);
+    setGuardProviderUrl(guardQuery.data.providerUrl);
+    setGuardModel(guardQuery.data.model);
+  }, [guardQuery.data]);
+
+  const saveGuard = async (clearApiKey = false) => {
+    setGuardBusy(true);
+    setGuardError(null);
+    setGuardNotice(null);
+    try {
+      const saved = await apiRequest<GuardLLMSettings>("/settings/guard", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: guardEnabled,
+          providerUrl: guardProviderUrl,
+          model: guardModel,
+          apiKey:
+            guardApiKey,
+          clearApiKey,
+        }),
+      });
+      setGuardSettings(saved);
+      setGuardEnabled(saved.enabled);
+      setGuardProviderUrl(saved.providerUrl);
+      setGuardModel(saved.model);
+      setGuardApiKey("");
+      setGuardNotice(
+        clearApiKey
+          ? "Guard LLM API key cleared; using the local keyword script."
+          : saved.enabled && saved.apiKeyConfigured
+            ? "Trace Guard LLM API saved. Live Guard inspection will use this API instead of the local keyword script."
+            : "Trace Guard settings saved. Local keyword script remains active until enabled with an API key.",
+      );
+    } catch (reason) {
+      setGuardError(messageOf(reason));
+    } finally {
+      setGuardBusy(false);
+    }
+  };
 
   const save = async () => {
     setBusy(true);
@@ -69,19 +121,13 @@ export default function Settings() {
   };
 
   return <>
-    <PageHeading
-      eyebrow="ADMIN / 06 · CONNECTION"
-      title="Engine settings"
-      description="Point the dashboard at the loopback live engine. The API key is stored server-side and is never returned to this browser."
-      actions={<StateTag tone={settings?.mode === "live" ? "green" : "neutral"}>{settings ? settings.mode.toUpperCase() : "LOADING"}</StateTag>}
-    />
-
     <div className="data-banner">
       <ShieldCheck size={18} />
       <span>
         <b>Two modes, one boundary.</b>
-        <small>Demo mode keeps every page on fixtures. Live mode is used by Targets &amp; scope to create an approved scope and run allowlisted reads. The engine must be running on this machine.</small>
+        <small>Demo mode keeps every page on fixtures. Live mode lets ZeroTrace run allowlisted reads through the loopback engine. The engine must be running on this machine.</small>
       </span>
+      <StateTag tone={settings?.mode === "live" ? "green" : "neutral"}>{settings ? settings.mode.toUpperCase() : "LOADING"}</StateTag>
     </div>
 
     <div className="two-column">
@@ -137,7 +183,7 @@ export default function Settings() {
         {!canAdmin && <div className="small-warning">Only an admin can change the engine connection. Operator and viewer sessions can inspect and test it.</div>}
         {notice && <div className="console-alert success" role="status"><ShieldCheck size={15} /><span>{notice}</span></div>}
         {error && <div className="console-alert" role="alert"><TriangleAlert size={15} /><span>{error}</span></div>}
-        {testResult && <div className="console-alert info" role="status">
+        {testResult && <div className={`console-alert ${testResult.ok ? "info" : ""}`} role="status">
           {testResult.ok ? <Cable size={15} /> : <TriangleAlert size={15} />}
           <span>
             {testResult.ok
@@ -163,6 +209,72 @@ export default function Settings() {
       </Panel>
     </div>
 
+    <Panel title="Trace Guard LLM API" subtitle="Optional OpenAI-compatible API key for Trace Guard prompt inspection. When enabled with a key, Trace Guard uses this API instead of the local keyword script." tag={guardSettings?.enabled && guardSettings?.apiKeyConfigured ? "LLM API ACTIVE" : "LOCAL SCRIPT"}>
+      {guardQuery.error && <div className="console-alert"><TriangleAlert size={15} /><span>{guardQuery.error}</span></div>}
+      <div className="field-grid">
+        <div className="field field-wide">
+          <label htmlFor="guard-provider-url">Provider chat completions URL</label>
+          <input
+            id="guard-provider-url"
+            value={guardProviderUrl}
+            onChange={(event) => setGuardProviderUrl(event.target.value)}
+            placeholder="https://api.openai.com/v1/chat/completions"
+            spellCheck={false}
+            autoComplete="off"
+          />
+          <small>Accepts HTTPS URLs (or HTTP on localhost/127.0.0.1 for local Ollama/vLLM).</small>
+        </div>
+        <div className="field">
+          <label htmlFor="guard-model">Model</label>
+          <input
+            id="guard-model"
+            value={guardModel}
+            onChange={(event) => setGuardModel(event.target.value)}
+            placeholder="gpt-4o-mini"
+            spellCheck={false}
+          />
+          <small>Model identifier sent to the provider endpoint.</small>
+        </div>
+        <div className="field">
+          <label htmlFor="guard-api-key">LLM API key</label>
+          <input
+            id="guard-api-key"
+            type="password"
+            value={guardApiKey}
+            onChange={(event) => setGuardApiKey(event.target.value)}
+            placeholder={guardSettings?.apiKeyConfigured ? "Saved key — leave blank to keep" : "Paste your provider API key"}
+            autoComplete="new-password"
+            spellCheck={false}
+          />
+          <small>{guardSettings?.apiKeyConfigured ? `Configured (${guardSettings.apiKeyHint ?? "hidden"}).` : "No key saved yet."} Stored server-side in instance/guard-settings.json.</small>
+        </div>
+      </div>
+      <label className="confirm-check">
+        <input
+          type="checkbox"
+          checked={guardEnabled}
+          onChange={(event) => setGuardEnabled(event.target.checked)}
+          disabled={guardBusy || !canAdmin}
+        />
+        <span>
+          <b>Use this LLM API in Trace Guard instead of the built-in keyword script.</b>
+          <small>Uncheck to fall back to the built-in offline keyword/regex &amp; PII detector.</small>
+        </span>
+      </label>
+      <div className="form-actions">
+        <button className="button button-primary" type="button" onClick={() => void saveGuard(false)} disabled={guardBusy || !canAdmin}>
+          <Save size={15} />{guardBusy ? "Saving…" : "Save Guard API"}
+        </button>
+        {guardSettings?.apiKeyConfigured && (
+          <button className="button button-ghost" type="button" onClick={() => void saveGuard(true)} disabled={guardBusy || !canAdmin}>
+            Clear key
+          </button>
+        )}
+      </div>
+      {guardNotice && <div className="console-alert success" role="status"><ShieldCheck size={15} /><span>{guardNotice}</span></div>}
+      {guardError && <div className="console-alert" role="alert"><TriangleAlert size={15} /><span>{guardError}</span></div>}
+    </Panel>
+
     <Panel title="Start the live engine" subtitle="Run this from the repository root. It binds to loopback only and uses the same default key as the dashboard." tag="TERMINAL">
       <div className="kv-list">
         <div className="kv-row"><span>COMMAND</span><b><code>python -m scripts.live_engine</code></b></div>
@@ -172,7 +284,7 @@ export default function Settings() {
       </div>
       <div className="small-warning">
         <ShieldCheck size={15} />
-        <span>The engine authenticates every API call, binds to 127.0.0.1, and only accepts targets inside an operator-created scope. Scans are bounded; there is no exploitation, brute force, or remediation.</span>
+        <span>The engine authenticates every API call, binds to 127.0.0.1, and only accepts targets inside an operator-created scope. Scans are bounded; there is no exploitation, brute force, or automatic remediation.</span>
       </div>
     </Panel>
   </>;

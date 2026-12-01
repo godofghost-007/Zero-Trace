@@ -8,27 +8,41 @@ creation requires an explicit ``authorized: true`` acknowledgement.
 
 from __future__ import annotations
 
-from pathlib import Path
+import hmac
 import re
 import time
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
-from flask import Blueprint, current_app, g, jsonify, request
+from flask import Blueprint, Response, current_app, g, jsonify, request
 
 from .services.engine import (
+    LOOPBACK_HOSTS,
     EngineClient,
     EngineError,
     EngineSettingsStore,
-    LOOPBACK_HOSTS,
     validate_api_key,
     validate_base_url,
     validate_mode,
+)
+from .services.guard_settings import (
+    GuardLLMError,
+    GuardLLMSettingsStore,
+    inspect_with_llm,
 )
 
 engine_api = Blueprint("engine_api", __name__)
 
 SCAN_ID_PATTERN = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+SCOPE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+TERMINAL_SCAN_STATES = {
+    "completed",
+    "partial",
+    "failed",
+    "timed_out",
+    "cancelled",
+}
 
 
 def _error(code: str, message: str, status: int):
@@ -51,7 +65,21 @@ def _store() -> EngineSettingsStore:
 
 def _client() -> EngineClient:
     settings = _store().load()
-    return EngineClient(settings.base_url, settings.api_key)
+    headers: dict[str, str] = {}
+    trace_id = getattr(g, "trace_id", None)
+    span_id = getattr(g, "span_id", None)
+    if trace_id and span_id:
+        headers["traceparent"] = f"00-{trace_id}-{span_id}-01"
+    principal = getattr(g, "principal", None)
+    if principal is not None:
+        # The engine is loopback-only and trusts the BFF's API key. Forward the
+        # authenticated identity so engine-side owner checks are per-user, not
+        # a single shared ``local-operator`` identity.
+        headers["X-ZeroTrace-Subject"] = str(principal.subject)
+        headers["X-ZeroTrace-Role"] = str(principal.role)
+    return EngineClient(
+        settings.base_url, settings.api_key, default_headers=headers
+    )
 
 
 def _json_body() -> dict[str, object] | None:
@@ -78,10 +106,12 @@ def protect_local_endpoints():
         origin = request.headers.get("Origin")
         if origin:
             try:
-                origin_host = urlsplit(origin).hostname
+                origin_host = (urlsplit(origin).hostname or "").lower()
+                request_host = (urlsplit(f"//{request.host}").hostname or "").lower()
             except ValueError:
                 origin_host = None
-            if origin_host not in LOOPBACK_HOSTS:
+                request_host = ""
+            if origin_host != request_host and origin_host not in LOOPBACK_HOSTS:
                 return _error("origin_denied", "Request origin is not allowed.", 403)
     return None
 
@@ -113,12 +143,9 @@ def update_engine_settings():
     api_key = payload.get("apiKey", "")
     if not isinstance(base_url, str) or not isinstance(mode, str):
         return _error("invalid_request", "baseUrl and mode must be strings.", 400)
-    if api_key is None or api_key == "":
-        resolved_key = current.api_key
-    elif isinstance(api_key, str):
-        resolved_key = validate_api_key(api_key)
-    else:
-        return _error("invalid_request", "apiKey must be a string.", 400)
+    # The engine API key is fixed for this installation and cannot be
+    # changed at runtime, so any operator input for apiKey is ignored.
+    resolved_key = current.api_key
     saved = _store().save(
         validate_base_url(base_url),
         resolved_key,
@@ -157,7 +184,25 @@ def test_engine():
 
 @engine_api.get("/engine/status")
 def engine_status():
-    return jsonify(_client().request("GET", "/api/v1/engine/status", timeout=6.0))
+    return jsonify(_client().request("GET", "/api/v1/engine/status", timeout=15.0))
+
+
+@engine_api.get("/engine/metrics")
+def engine_metrics():
+    if not current_app.config.get("METRICS_ENABLED", False):
+        return _error("metrics_disabled", "Metrics are not enabled.", 404)
+    token = str(current_app.config.get("METRICS_TOKEN", "")).strip()
+    if token:
+        supplied = request.headers.get("Authorization", "")
+        if not hmac.compare_digest(supplied, f"Bearer {token}"):
+            return _error(
+                "metrics_unauthorized", "A metrics token is required.", 401
+            )
+    return Response(
+        _client().metrics(),
+        mimetype="text/plain",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @engine_api.get("/engine/readiness")
@@ -169,7 +214,18 @@ def engine_readiness():
 
 @engine_api.get("/engine/scopes")
 def engine_scopes():
-    return jsonify(_client().request("GET", "/api/v1/recon/scopes", timeout=6.0))
+    return jsonify(_client().request("GET", "/api/v1/recon/scopes", timeout=15.0))
+
+
+@engine_api.delete("/engine/scopes/<scope_id>")
+def delete_engine_scope(scope_id: str):
+    if not SCOPE_ID_PATTERN.fullmatch(scope_id):
+        return _error("invalid_request", "Scope ID is invalid.", 400)
+    return jsonify(
+        _client().request(
+            "DELETE", f"/api/v1/recon/scopes/{scope_id}", timeout=15.0
+        )
+    )
 
 
 @engine_api.post("/engine/scopes")
@@ -199,7 +255,7 @@ def create_engine_scope():
     if not isinstance(fields.get("targets"), list) or not fields["targets"]:
         return _error("invalid_request", "At least one target is required.", 400)
     return jsonify(
-        _client().request("POST", "/api/v1/recon/scopes", fields, timeout=8.0)
+        _client().request("POST", "/api/v1/recon/scopes", fields, timeout=15.0)
     ), 201
 
 
@@ -234,12 +290,12 @@ def verify_engine_authorization():
         return _error("invalid_request", "A challengeId is required.", 400)
     if (
         not isinstance(profile_ids, list)
-        or not 1 <= len(profile_ids) <= 4
+        or not 1 <= len(profile_ids) <= 8
         or any(not isinstance(item, str) or not item.strip() for item in profile_ids)
     ):
         return _error(
             "invalid_request",
-            "profileIds must contain one to four profile identifiers.",
+            "profileIds must contain one to eight profile identifiers.",
             400,
         )
     return jsonify(
@@ -254,7 +310,7 @@ def verify_engine_authorization():
 
 @engine_api.get("/engine/scans")
 def engine_scans():
-    return jsonify(_client().request("GET", "/api/v1/recon/scans", timeout=6.0))
+    return jsonify(_client().request("GET", "/api/v1/recon/scans", timeout=15.0))
 
 
 @engine_api.post("/engine/scans")
@@ -273,7 +329,7 @@ def create_engine_scan():
     )
     fields.pop("authorized", None)
     return jsonify(
-        _client().request("POST", "/api/v1/recon/scans", fields, timeout=12.0)
+        _client().request("POST", "/api/v1/recon/scans", fields, timeout=60.0)
     ), 202
 
 
@@ -283,7 +339,7 @@ def engine_scan_status(scan_id: str):
         return _error("invalid_request", "Scan ID is invalid.", 400)
     return jsonify(
         _client().request(
-            "GET", f"/api/v1/recon/scans/{scan_id}", timeout=6.0
+            "GET", f"/api/v1/recon/scans/{scan_id}", timeout=15.0
         )
     )
 
@@ -294,7 +350,150 @@ def engine_scan_result(scan_id: str):
         return _error("invalid_request", "Scan ID is invalid.", 400)
     return jsonify(
         _client().request(
-            "GET", f"/api/v1/recon/scans/{scan_id}/result", timeout=8.0
+            "GET", f"/api/v1/recon/scans/{scan_id}/result", timeout=60.0
+        )
+    )
+
+
+@engine_api.get("/engine/records")
+def engine_records():
+    """Return the latest persisted scan result per target/profile.
+
+    The engine already stores bounded, normalized results. This adapter groups
+    them by target so the Database view and report downloads can show Nmap,
+    Subfinder, TLS metadata and synthetic inventory without exposing engine
+    internals to the browser.
+    """
+
+    client = _client()
+    payload = client.request("GET", "/api/v1/recon/scans", timeout=15.0)
+    scans = payload.get("items", []) if isinstance(payload, dict) else []
+    latest: dict[tuple[str, str, str], dict[str, object]] = {}
+    for scan in scans:
+        if not isinstance(scan, dict):
+            continue
+        scope_id = str(scan.get("scopeId", ""))
+        target = str(scan.get("target", ""))
+        profile_id = str(scan.get("profileId", ""))
+        scan_id = str(scan.get("scanId", ""))
+        if not scope_id or not target or not profile_id or not scan_id:
+            continue
+        latest[(scope_id, target, profile_id)] = scan
+
+    grouped: dict[tuple[str, str], list[dict[str, object]]] = {}
+    for (scope_id, target, profile_id), scan in latest.items():
+        scan_id = str(scan.get("scanId", ""))
+        state = str(scan.get("state", "unknown"))
+        record: dict[str, object] = {
+            "scanId": scan_id,
+            "scopeId": scope_id,
+            "target": target,
+            "profileId": profile_id,
+            "state": state,
+            "createdAt": scan.get("createdAt"),
+            "updatedAt": scan.get("updatedAt"),
+            "assets": [],
+            "services": [],
+            "tlsFindings": [],
+            "warnings": [],
+        }
+        if state in TERMINAL_SCAN_STATES and SCAN_ID_PATTERN.fullmatch(scan_id):
+            try:
+                result = client.request(
+                    "GET",
+                    f"/api/v1/recon/scans/{scan_id}/result",
+                    timeout=20.0,
+                )
+            except EngineError:
+                result = None
+            if isinstance(result, dict):
+                record.update(
+                    {
+                        "assets": result.get("assets", []),
+                        "services": result.get("services", []),
+                        "tlsFindings": result.get("tlsFindings", []),
+                        "warnings": result.get("warnings", []),
+                    }
+                )
+        grouped.setdefault((scope_id, target), []).append(record)
+
+    items = []
+    for (scope_id, target), records in grouped.items():
+        records.sort(key=lambda item: str(item["profileId"]))
+        items.append(
+            {"scopeId": scope_id, "target": target, "scans": records}
+        )
+    items.sort(key=lambda item: (str(item["target"]), str(item["scopeId"])))
+    return jsonify({"items": items})
+
+
+@engine_api.get("/engine/schedules")
+def engine_schedules():
+    return jsonify(
+        _client().request("GET", "/api/v1/recon/schedules", timeout=6.0)
+    )
+
+
+@engine_api.post("/engine/schedules")
+def create_engine_schedule():
+    payload = _json_body()
+    if payload is None:
+        return _error("invalid_request", "A JSON object is required.", 400)
+    if payload.get("authorized") is not True:
+        return _error(
+            "authorization_required",
+            "Confirm that you are authorized to schedule this target.",
+            400,
+        )
+    fields = _only(
+        payload,
+        {
+            "authorized",
+            "scopeId",
+            "target",
+            "profileId",
+            "intervalSeconds",
+        },
+    )
+    fields.pop("authorized", None)
+    interval = fields.get("intervalSeconds")
+    if not isinstance(interval, int) or isinstance(interval, bool):
+        return _error(
+            "invalid_request", "intervalSeconds must be an integer.", 400
+        )
+    if not 300 <= interval <= 604800:
+        return _error(
+            "invalid_request",
+            "intervalSeconds must be between 300 and 604800.",
+            400,
+        )
+    return jsonify(
+        _client().request("POST", "/api/v1/recon/schedules", fields, timeout=8.0)
+    ), 201
+
+
+@engine_api.post("/engine/schedules/<schedule_id>/run")
+def run_engine_schedule(schedule_id: str):
+    if not SCAN_ID_PATTERN.fullmatch(schedule_id):
+        return _error("invalid_request", "Schedule ID is invalid.", 400)
+    return jsonify(
+        _client().request(
+            "POST",
+            f"/api/v1/recon/schedules/{schedule_id}/run",
+            timeout=12.0,
+        )
+    )
+
+
+@engine_api.delete("/engine/schedules/<schedule_id>")
+def disable_engine_schedule(schedule_id: str):
+    if not SCAN_ID_PATTERN.fullmatch(schedule_id):
+        return _error("invalid_request", "Schedule ID is invalid.", 400)
+    return jsonify(
+        _client().request(
+            "DELETE",
+            f"/api/v1/recon/schedules/{schedule_id}",
+            timeout=8.0,
         )
     )
 
@@ -310,6 +509,18 @@ def engine_guard_inspect():
         return _error("invalid_request", "Text is required.", 400)
     if len(text) > 8_000:
         return _error("invalid_request", "Text exceeds the 8,000 character limit.", 400)
+    guard_path = current_app.config.get("GUARD_SETTINGS_PATH")
+    guard_store = GuardLLMSettingsStore(
+        Path(guard_path)
+        if guard_path
+        else Path(current_app.config["DATA_DIR"]) / "guard-settings.json"
+    )
+    guard_settings = guard_store.load()
+    if guard_settings.enabled and guard_settings.api_key:
+        try:
+            return jsonify(inspect_with_llm(guard_settings, text))
+        except GuardLLMError as error:
+            return _error("guard_llm_error", str(error), error.status_code)
     return jsonify(
         _client().request(
             "POST", "/api/v1/guard/inspect", {"text": text}, timeout=6.0
@@ -363,7 +574,7 @@ def run_engine_intel_schedule():
         _client().request(
             "POST",
             f"/api/v1/intel/schedule/run{query}",
-            timeout=45.0,
+            timeout=300.0,
         )
     )
 
@@ -380,4 +591,104 @@ def engine_intel_findings():
         _client().request(
             "GET", f"/api/v1/findings?{query}", timeout=6.0
         )
+    )
+
+
+@engine_api.get("/engine/remediation")
+def engine_list_remediation():
+    query = urlencode(
+        {
+            key: request.args.get(key)
+            for key in ("from", "to", "day")
+            if request.args.get(key)
+        }
+    )
+    path = "/api/v1/remediation" + (f"?{query}" if query else "")
+    return jsonify(_client().request("GET", path, timeout=15.0))
+
+
+@engine_api.post("/engine/remediation")
+def engine_create_remediation():
+    payload = _json_body()
+    if payload is None:
+        return _error("invalid_request", "A JSON object is required.", 400)
+    fields = _only(
+        payload,
+        {
+            "scopeId",
+            "target",
+            "assetId",
+            "serviceId",
+            "cveId",
+            "protocol",
+            "port",
+        },
+    )
+    if not isinstance(fields.get("port"), int) or not 1 <= fields["port"] <= 65535:
+        return _error("invalid_request", "port must be an integer between 1 and 65535.", 400)
+    return jsonify(
+        _client().request("POST", "/api/v1/remediation", fields, timeout=15.0)
+    ), 201
+
+
+@engine_api.post("/engine/remediation/<remediation_id>/run")
+def engine_run_remediation(remediation_id: str):
+    payload = _json_body()
+    if payload is None:
+        return _error("invalid_request", "A JSON object is required.", 400)
+    fields = _only(payload, {"confirm"})
+    if fields.get("confirm") is not True:
+        return _error("invalid_request", "confirm must be true.", 400)
+    return jsonify(
+        _client().request(
+            "POST",
+            f"/api/v1/remediation/{remediation_id}/run",
+            fields,
+            timeout=45.0,
+        )
+    )
+
+
+@engine_api.post("/engine/remediation/<remediation_id>/revert")
+def engine_revert_remediation(remediation_id: str):
+    payload = _json_body()
+    if payload is None:
+        return _error("invalid_request", "A JSON object is required.", 400)
+    fields = _only(payload, {"confirm"})
+    if fields.get("confirm") is not True:
+        return _error("invalid_request", "confirm must be true.", 400)
+    return jsonify(
+        _client().request(
+            "POST",
+            f"/api/v1/remediation/{remediation_id}/revert",
+            fields,
+            timeout=45.0,
+        )
+    )
+
+
+@engine_api.delete("/engine/remediation/<remediation_id>")
+def engine_delete_remediation(remediation_id: str):
+    return jsonify(
+        _client().request(
+            "DELETE",
+            f"/api/v1/remediation/{remediation_id}",
+            timeout=15.0,
+        )
+    )
+
+
+@engine_api.get("/engine/scanner-config")
+def engine_get_scanner_config():
+    return jsonify(_client().request("GET", "/api/v1/scanner-config", timeout=15.0))
+
+
+@engine_api.put("/engine/scanner-config")
+def engine_put_scanner_config():
+    payload = _json_body()
+    if payload is None:
+        return _error("invalid_request", "A JSON object is required.", 400)
+    fields = _only(payload, {"nmap", "subfinder"})
+    return jsonify(
+        _client().request("PUT", "/api/v1/scanner-config", fields, timeout=15.0)
     )
